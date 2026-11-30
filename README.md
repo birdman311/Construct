@@ -3,7 +3,7 @@
 Construct is a Nintendo Switch and Switch 2 emulator for Windows and soon Linux, built on Eden and tuned for Hyrule Warriors: Age of Imprisonment. It has Switch 2 fixes, a custom ancient-style theme with a few easter eggs if your willing to find them. I hope you all enjoy i have spent ages working on this
 
 DOWNLOAD
-Download Construct-windows-x64.zip** from [Releases](../../releases) for the finished exe.
+Download Construct-windows-x64.zip from [Releases](../../releases) for the finished exe.
 
 You need your own keys, firmware and games, dumped from your own console. Construct includes none of them.
 
