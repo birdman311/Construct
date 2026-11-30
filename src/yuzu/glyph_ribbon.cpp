@@ -3,7 +3,9 @@
 
 #include "yuzu/glyph_ribbon.h"
 
+#include <algorithm>
 #include <cmath>
+#include <vector>
 
 #include <QAction>
 #include <QApplication>
@@ -22,10 +24,14 @@ namespace {
 // Must match ATLAS in tools/theme/make_construct_script_art.py: 26 letters, '-', '*' (spiral curl).
 constexpr char kAtlasOrder[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ-*";
 constexpr int kCell = 128;
-constexpr double kSpeed = 26.0; // px per second
 constexpr int kRepeats = 3;     // each message passes this many times before the next one
-const QColor kMint{92, 232, 176};
 const QColor kGold{232, 200, 108};
+
+// Look options (ConstructLooks): set before the ribbons are refreshed.
+GlyphRibbon::Style g_style;
+double g_speed = 26.0; // px per second
+QColor g_color{92, 232, 176};
+std::vector<GlyphRibbon*> g_ribbons;
 
 int AtlasIndex(QChar c) {
     const char ch = c.toUpper().toLatin1();
@@ -81,7 +87,26 @@ const QString kTouchGrass = QStringLiteral("DUDE TOUCH SOME GRASS");
 constexpr qint64 kHourMs = 60LL * 60 * 1000;
 } // namespace
 
+GlyphRibbon::~GlyphRibbon() {
+    std::erase(g_ribbons, this);
+}
+
+void GlyphRibbon::SetStyle(const Style& style) {
+    g_style = style;
+    g_speed = std::clamp(style.speed, 0.0, 400.0);
+    g_color = style.color.isValid() ? style.color : QColor(92, 232, 176);
+    for (GlyphRibbon* ribbon : g_ribbons) {
+        // own messages replace Construct's; switching back restores them
+        const QStringList& own =
+            ribbon->place == Place::MenuBar ? style.top_messages : style.bottom_messages;
+        ribbon->messages = own.isEmpty() ? MessagesFor(ribbon->place) : own;
+        ribbon->message_index = 0;
+        ribbon->RefreshTheme();
+    }
+}
+
 GlyphRibbon::GlyphRibbon(Place place_, QWidget* parent) : QWidget(parent), place{place_} {
+    g_ribbons.push_back(this);
     setAttribute(Qt::WA_TransparentForMouseEvents, false);
     setAttribute(Qt::WA_TranslucentBackground);
     setAttribute(Qt::WA_NoSystemBackground);
@@ -106,7 +131,9 @@ GlyphRibbon::GlyphRibbon(Place place_, QWidget* parent) : QWidget(parent), place
 }
 
 void GlyphRibbon::RefreshTheme() {
-    theme_active = !atlas.isNull() && qApp->styleSheet().contains(QStringLiteral("construct_qss"));
+    const bool wanted = place == Place::MenuBar ? g_style.top : g_style.bottom;
+    theme_active = wanted && !atlas.isNull() &&
+                   qApp->styleSheet().contains(QStringLiteral("construct_qss"));
     setVisible(theme_active);
     if (theme_active) {
         Rebuild();
@@ -176,7 +203,7 @@ QString GlyphRibbon::NextMessage(bool& gold) {
         repeats_left = kRepeats;
         message_index = (message_index + 1) % messages.size();
         // one in fifteen message changes slips in a gold secret line
-        if (QRandomGenerator::global()->bounded(15) == 0) {
+        if (g_style.secret_messages && QRandomGenerator::global()->bounded(15) == 0) {
             gold = true;
             return kSecrets[QRandomGenerator::global()->bounded(int(kSecrets.size()))];
         }
@@ -210,7 +237,7 @@ GlyphRibbon::Segment GlyphRibbon::MakeSegment(const QString& text, bool gold) co
         }
         // tint the white art
         p.setCompositionMode(QPainter::CompositionMode_SourceIn);
-        p.fillRect(QRectF(0, 0, w, h), gold ? kGold : kMint);
+        p.fillRect(QRectF(0, 0, w, h), gold ? kGold : g_color);
     }
     return Segment{QPixmap::fromImage(img), text, w};
 }
@@ -270,7 +297,7 @@ void GlyphRibbon::Tick() {
     const qint64 now = clock.elapsed();
     const double dt = std::min<qint64>(now - last_ms, 200) / 1000.0;
     last_ms = now;
-    const double speed = now < boost_until_ms ? kSpeed * 7 : kSpeed;
+    const double speed = now < boost_until_ms ? std::max(g_speed, 26.0) * 7 : g_speed;
     head_x -= speed * dt;
     while (!segments.empty() && head_x + segments.front().width < 0) {
         head_x += segments.front().width;

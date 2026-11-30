@@ -29,6 +29,7 @@ RomFSFactory::RomFSFactory(Loader::AppLoader& app_loader, ContentProvider& provi
     }
 
     updatable = app_loader.IsRomFSUpdatable();
+    is_nup = app_loader.GetFileType() == Loader::FileType::NUP;
 }
 
 RomFSFactory::~RomFSFactory() = default;
@@ -39,6 +40,13 @@ void RomFSFactory::SetPackedUpdate(VirtualFile update_raw_file) {
 
 VirtualFile RomFSFactory::OpenCurrentProcess(u64 current_process_title_id) const {
     if (!updatable) {
+        if (is_nup) {
+            // A NUP already carries its update merged, but LayeredFS mods
+            // (load/<title>/<mod>/romfs) still apply; no NCA, so no update step.
+            const PatchManager mods{current_process_title_id, filesystem_controller,
+                                    content_provider};
+            return mods.PatchRomFS(nullptr, file, ContentRecordType::Program, nullptr);
+        }
         return file;
     }
 

@@ -5,6 +5,9 @@
 // Other platforms do, and thus have conflicting VulkanMemoryAllocator symbols
 #include "core/launch_params.h"
 #include "yuzu/glyph_ribbon.h"
+#include "yuzu/construct_looks.h"
+#include "yuzu/construct_backdrop.h"
+#include "yuzu/construct_look_editor.h"
 #if defined(QT_STATICPLUGIN) && !defined(__APPLE__)
 #undef VMA_IMPLEMENTATION
 #endif
@@ -43,6 +46,7 @@
 #include "set_play_time_dialog.h"
 #include "util/util.h"
 #include "yuzu/game/game_list.h"
+#include "yuzu/nup_dialogs.h"
 
 #include "applets/qt_amiibo_settings.h"
 #include "applets/qt_controller.h"
@@ -67,6 +71,7 @@
 
 #if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
 #include <QStyleHints>
+#include <QStandardPaths>
 #endif
 
 #include <QActionGroup>
@@ -85,6 +90,9 @@
 #include <QShortcut>
 #include <QStatusBar>
 #include <QtConcurrentRun>
+#include <QTimer>
+#include <chrono>
+#include "core/file_sys/nup_writer.h"
 
 // Qt Common //
 #include "qt_common/config/shared_translation.h"
@@ -567,6 +575,12 @@ MainWindow::MainWindow(bool has_broken_vulkan)
 }
 
 MainWindow::~MainWindow() {
+    // Wait for a running NUP conversion, extraction or metadata edit to stop.
+    if (nup_cancel) {
+        nup_cancel->store(true);
+    }
+    nup_watcher.waitForFinished();
+
     // will get automatically deleted otherwise
     if (render_window->parent() == nullptr) {
         delete render_window;
@@ -940,6 +954,13 @@ void MainWindow::InitializeWidgets() {
     game_list = new GameList(QtCommon::vfs, QtCommon::provider.get(), *play_time_manager,
                              *QtCommon::system, this);
     ui->horizontalLayout->addWidget(game_list);
+    ConstructBackdrop::Instance().SetGameList(game_list); // look backgrounds
+    // look part styles can colour the filter bar's own background
+    for (QWidget* w : game_list->findChildren<QWidget*>()) {
+        if (w->inherits("GameListSearchField")) {
+            w->setAttribute(Qt::WA_StyledBackground, true);
+        }
+    }
 
     game_list_placeholder = new GameListPlaceholder(this);
     ui->horizontalLayout->addWidget(game_list_placeholder);
@@ -1500,6 +1521,11 @@ void MainWindow::ConnectWidgetEvents() {
     connect(game_list, &GameList::DumpRomFSRequested, this, &MainWindow::OnGameListDumpRomFS);
     connect(game_list, &GameList::VerifyIntegrityRequested, this,
             &MainWindow::OnGameListVerifyIntegrity);
+    connect(game_list, &GameList::ConvertToNupRequested, this,
+            &MainWindow::OnGameListConvertToNup);
+    connect(game_list, &GameList::ExtractNupRequested, this, &MainWindow::OnGameListExtractNup);
+    connect(game_list, &GameList::EditNupMetadataRequested, this,
+            &MainWindow::OnGameListEditNupMetadata);
     connect(game_list, &GameList::CopyTIDRequested, this, &MainWindow::OnGameListCopyTID);
     connect(game_list, &GameList::CreateShortcut, this, &MainWindow::OnGameListCreateShortcut);
     connect(game_list, &GameList::AddDirectory, this, &MainWindow::OnGameListAddDirectory);
@@ -1556,6 +1582,18 @@ void MainWindow::ConnectMenuEvents() {
     connect_menu(ui->action_Single_Window_Mode, &MainWindow::ToggleWindowMode);
     connect_menu(ui->action_Show_Filter_Bar, &MainWindow::OnToggleFilterBar);
     connect_menu(ui->action_Show_Status_Bar, &MainWindow::OnToggleStatusBar);
+#ifndef CONSTRUCT_NO_LOOKS // the public build leaves custom looks out
+    {
+        // Construct: Edit Look (click the window's parts to style them, move stickers and text)
+        auto* edit_look = new QAction(tr("Edit &Look..."), this);
+        edit_look->setObjectName(QStringLiteral("action_Edit_Look"));
+        const auto view_actions = ui->menu_View->actions();
+        const auto at = view_actions.indexOf(ui->action_Show_Status_Bar);
+        ui->menu_View->insertAction(at >= 0 && at + 1 < view_actions.size() ? view_actions[at + 1] : nullptr,
+                                    edit_look);
+        connect(edit_look, &QAction::triggered, this, [this] { StartLookEditor(); });
+    }
+#endif
     connect_menu(ui->action_Show_Performance_Overlay, &MainWindow::OnTogglePerfOverlay);
 #ifdef HAS_RESHADE
     connect_menu(ui->action_Post_Processing_Shaders, &MainWindow::OnPostProcessingShaders);
@@ -1940,6 +1978,12 @@ bool MainWindow::SelectAndSetCurrentUser(
 
 void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletParameters params,
                           StartGameType type) {
+    if (nup_running && filename.toStdString() == nup_source_path) {
+        QMessageBox::information(this, tr("Conversion in Progress"),
+                                 tr("This game cannot be started while its NUP task is "
+                                    "running."));
+        return;
+    }
     LOG_INFO(Frontend, "Construct starting...");
 
     if (params.program_id == 0 ||
@@ -2678,6 +2722,387 @@ void MainWindow::OnGameListDumpRomFS(u64 program_id, const std::string& game_pat
 // END
 void MainWindow::OnGameListVerifyIntegrity(const std::string& game_path) {
     QtCommon::Content::VerifyGameContents(game_path);
+}
+
+void MainWindow::OnGameListConvertToNup(const std::string& game_path) {
+    if (nup_running)
+        return;
+
+    const auto root = FileSys::Nup::DumpRootFromMain(
+        std::filesystem::path{std::u8string{game_path.begin(), game_path.end()}});
+    if (!root)
+        return;
+    const QString convert_title = tr("Convert to NUP");
+    const auto archive = FileSys::Nup::DefaultArchivePath(*root);
+    if (std::filesystem::exists(archive)) {
+        QMessageBox::information(this, convert_title,
+                                 tr("The target archive already exists:\n%1")
+                                     .arg(QString::fromStdString(Common::FS::PathToUTF8String(archive))));
+        return;
+    }
+
+    const bool resume = FileSys::Nup::HasResumableJournal(archive);
+    bool delete_sources = resume;
+    FileSys::Nup::Metadata metadata;
+    QString progress_title;
+    QPixmap progress_icon;
+    if (resume) {
+        if (QMessageBox::question(this, tr("Resume Conversion"),
+                                  tr("Resume the interrupted conversion?"),
+                                  QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes)
+            return;
+    } else {
+        u64 needed{};
+        {
+            std::error_code ec;
+            for (std::filesystem::recursive_directory_iterator it(*root, ec), end;
+                 !ec && it != end; it.increment(ec)) {
+                if (it->is_regular_file(ec))
+                    needed += it->file_size(ec);
+            }
+        }
+        std::error_code space_error;
+        const auto space = std::filesystem::space(archive.parent_path(), space_error);
+        NupMetadataDialog dialog(*root, archive, needed, space_error ? 0 : space.available, this);
+        if (dialog.exec() != QDialog::Accepted)
+            return;
+        delete_sources = dialog.DeleteSources();
+        metadata = dialog.Metadata();
+        progress_title = dialog.DisplayName();
+        progress_icon = dialog.CurrentIcon();
+    }
+
+    nup_running = true;
+    nup_source_path = game_path;
+    game_list->SetNupConversionRunning(true);
+    nup_cancel = std::make_shared<std::atomic_bool>(false);
+    nup_progress = new NupProgressDialog(tr("Converting to NUP"), progress_title, progress_icon, this);
+    connect(nup_progress, &NupProgressDialog::CancelRequested, this,
+            [this, cancel = nup_cancel] {
+                cancel->store(true);
+                if (nup_progress)
+                    nup_progress->SetCancelling();
+            });
+    nup_progress->show();
+
+    const auto cancel = nup_cancel;
+    auto last_update = std::make_shared<std::chrono::steady_clock::time_point>();
+    nup_watcher.setFuture(QtConcurrent::run([this, root = *root, archive, delete_sources, metadata,
+                                                  cancel, last_update] {
+        std::string error;
+        const auto on_progress = [this, last_update](
+                                     const FileSys::Nup::PackProgress& progress) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now - *last_update < std::chrono::milliseconds(200))
+                    return;
+                *last_update = now;
+                QMetaObject::invokeMethod(
+                    this,
+                    [this, progress] {
+                        if (!nup_progress)
+                            return;
+                        nup_progress->SetProgress(progress);
+                    },
+                    Qt::QueuedConnection);
+        };
+        const auto result = FileSys::Nup::PackDump(
+            root, archive, {.delete_sources = delete_sources, .metadata = metadata}, on_progress,
+            cancel.get(), &error);
+        QMetaObject::invokeMethod(
+            this,
+            [this, result, delete_sources, error] {
+                nup_running = false;
+                nup_source_path.clear();
+                game_list->SetNupConversionRunning(false);
+                if (nup_progress) {
+                    nup_progress->Finish();
+                    nup_progress->deleteLater();
+                    nup_progress = nullptr;
+                }
+                nup_cancel.reset();
+                switch (result) {
+                case FileSys::Nup::PackResult::Success:
+                    QMessageBox::information(
+                        this, tr("Conversion Complete"),
+                        delete_sources ? tr("The NUP was created and the loose folder was "
+                                            "removed.")
+                                       : tr("The NUP was created. You can delete the loose "
+                                            "folder if you no longer need it."));
+                    OnGameListRefresh();
+                    break;
+                case FileSys::Nup::PackResult::Cancelled:
+                    if (delete_sources)
+                        QMessageBox::information(this, tr("Conversion Cancelled"),
+                                                 tr("The conversion can be resumed by choosing "
+                                                    "Convert to NUP again."));
+                    break;
+                case FileSys::Nup::PackResult::InvalidSource:
+                case FileSys::Nup::PackResult::IoError:
+                    QMessageBox::critical(this, tr("Conversion Failed"),
+                                          QString::fromStdString(error));
+                    break;
+                }
+            },
+            Qt::QueuedConnection);
+        return result;
+    }));
+}
+
+void MainWindow::OnGameListExtractNup(const std::string& game_path) {
+    if (nup_running) {
+        return;
+    }
+    const auto to_path = [](const std::string& utf8) {
+        return std::filesystem::path{std::u8string{utf8.begin(), utf8.end()}};
+    };
+    const auto archive = to_path(game_path);
+
+    // Construct: extract into the player's game folder, so the game shows up in the list.
+    // Prefer a game folder named like "Switch 2 Games", then the folder the NUP is in, then any
+    // game folder; with none at all, create "Switch 2 Games" on the Desktop and add it.
+    std::filesystem::path target_dir;
+    {
+        std::vector<std::filesystem::path> dirs;
+        for (const auto& dir : UISettings::values.game_dirs) {
+            if (dir.path == "SDMC" || dir.path == "UserNAND" || dir.path == "SysNAND") {
+                continue;
+            }
+            const auto path = to_path(dir.path);
+            std::error_code ec;
+            if (std::filesystem::is_directory(path, ec)) {
+                dirs.push_back(path);
+            }
+        }
+        const auto lower = [](std::string s) {
+            std::transform(s.begin(), s.end(), s.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return s;
+        };
+        for (const auto& dir : dirs) {
+            if (lower(Common::FS::PathToUTF8String(dir.filename())).find("switch 2") !=
+                std::string::npos) {
+                target_dir = dir;
+                break;
+            }
+        }
+        if (target_dir.empty()) {
+            std::error_code ec;
+            for (const auto& dir : dirs) {
+                if (std::filesystem::equivalent(dir, archive.parent_path(), ec)) {
+                    target_dir = dir;
+                    break;
+                }
+            }
+        }
+        if (target_dir.empty() && !dirs.empty()) {
+            target_dir = dirs.front();
+        }
+        if (target_dir.empty()) {
+            QString desktop = QStandardPaths::writableLocation(QStandardPaths::DesktopLocation);
+            if (desktop.isEmpty()) {
+                desktop = QDir::homePath();
+            }
+            target_dir = to_path(QString(desktop + QStringLiteral("/Switch 2 Games")).toStdString());
+            std::error_code ec;
+            std::filesystem::create_directories(target_dir, ec);
+            if (!ec) {
+                UISettings::values.game_dirs.append(
+                    UISettings::GameDir{Common::FS::PathToUTF8String(target_dir), false, true});
+            }
+        }
+    }
+    const auto default_out = target_dir.empty()
+                                 ? FileSys::Nup::DefaultExtractPath(archive)
+                                 : target_dir / FileSys::Nup::DefaultExtractPath(archive).filename();
+
+    const auto out_dir = QFileDialog::getSaveFileName(
+        this, tr("Extract NUP"),
+        QString::fromStdString(Common::FS::PathToUTF8String(default_out)));
+    if (out_dir.isEmpty()) {
+        return;
+    }
+    const auto out_path = to_path(out_dir.toStdString());
+    if (std::filesystem::exists(out_path)) {
+        QMessageBox::information(this, tr("Extract NUP"),
+                                 tr("The target directory already exists:\n%1").arg(out_dir));
+        return;
+    }
+    const auto probed = FileSys::Nup::ProbeNupMetadata(archive);
+    const QString progress_title =
+        QString::fromStdString(probed.title_name).trimmed().isEmpty()
+            ? tr("Extracting NUP")
+            : QString::fromStdString(probed.title_name);
+    QPixmap progress_icon;
+    if (!probed.icon.empty()) {
+        progress_icon.loadFromData(probed.icon.data(),
+                                   static_cast<uint>(probed.icon.size()));
+    }
+
+    nup_running = true;
+    nup_source_path = game_path;
+    game_list->SetNupConversionRunning(true);
+    nup_cancel = std::make_shared<std::atomic_bool>(false);
+    nup_progress = new NupProgressDialog(tr("Extracting NUP"), progress_title, progress_icon, this);
+    connect(nup_progress, &NupProgressDialog::CancelRequested, this,
+            [this, cancel = nup_cancel] {
+                cancel->store(true);
+                if (nup_progress) {
+                    nup_progress->SetCancelling();
+                }
+            });
+    nup_progress->show();
+
+    const auto cancel = nup_cancel;
+    auto last_update = std::make_shared<std::chrono::steady_clock::time_point>();
+    nup_watcher.setFuture(QtConcurrent::run([this, archive, out_path, cancel, last_update] {
+        std::string error;
+        const auto on_progress = [this,
+                                  last_update](const FileSys::Nup::PackProgress& progress) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now - *last_update < std::chrono::milliseconds(200)) {
+                return;
+            }
+            *last_update = now;
+            QMetaObject::invokeMethod(
+                this,
+                [this, progress] {
+                    if (!nup_progress) {
+                        return;
+                    }
+                    nup_progress->SetProgress(progress);
+                },
+                Qt::QueuedConnection);
+        };
+        const auto result =
+            FileSys::Nup::ExtractNup(archive, out_path, on_progress, cancel.get(), &error);
+        QMetaObject::invokeMethod(
+            this,
+            [this, result, error, out_path] {
+                nup_running = false;
+                nup_source_path.clear();
+                game_list->SetNupConversionRunning(false);
+                if (nup_progress) {
+                    nup_progress->Finish();
+                    nup_progress->deleteLater();
+                    nup_progress = nullptr;
+                }
+                nup_cancel.reset();
+                switch (result) {
+                case FileSys::Nup::ExtractResult::Success:
+                    QMessageBox::information(
+                        this, tr("Extraction Complete"),
+                        tr("The NUP was extracted. You can delete the NUP file if you no longer "
+                           "need it."));
+                    // Only a new loose dump can appear, so one rescan is enough. The full refresh
+                    // also rescans external content and the firmware on the UI thread.
+                    game_list->RefreshGameDirectory();
+                    break;
+                case FileSys::Nup::ExtractResult::Cancelled:
+                    break;
+                case FileSys::Nup::ExtractResult::InvalidSource:
+                case FileSys::Nup::ExtractResult::IoError:
+                    QMessageBox::critical(this, tr("Extraction Failed"),
+                                          QString::fromStdString(error));
+                    break;
+                }
+            },
+            Qt::QueuedConnection);
+        return FileSys::Nup::PackResult::Success;
+    }));
+}
+
+void MainWindow::OnGameListEditNupMetadata(const std::string& game_path) {
+    if (nup_running) {
+        return;
+    }
+    const auto to_path = [](const std::string& utf8) {
+        return std::filesystem::path{std::u8string{utf8.begin(), utf8.end()}};
+    };
+    const auto archive = to_path(game_path);
+    NupEditDialog dialog(archive, this);
+    if (dialog.exec() != QDialog::Accepted) {
+        return;
+    }
+    const auto edit = dialog.Edit();
+    if (!edit.title_name && !edit.icon && !edit.display_version && !edit.publisher &&
+        !edit.localized_titles) {
+        return;
+    }
+    const QString progress_title = dialog.DisplayName();
+    const QPixmap progress_icon = dialog.CurrentIcon();
+
+    nup_running = true;
+    nup_source_path = game_path;
+    game_list->SetNupConversionRunning(true);
+    nup_cancel = std::make_shared<std::atomic_bool>(false);
+    nup_progress = new NupProgressDialog(tr("Editing NUP Metadata"), progress_title, progress_icon,
+                                         this);
+    connect(nup_progress, &NupProgressDialog::CancelRequested, this,
+            [this, cancel = nup_cancel] {
+                cancel->store(true);
+                if (nup_progress) {
+                    nup_progress->SetCancelling();
+                }
+            });
+    nup_progress->show();
+
+    const auto cancel = nup_cancel;
+    auto last_update = std::make_shared<std::chrono::steady_clock::time_point>();
+    nup_watcher.setFuture(QtConcurrent::run([this, archive, edit, cancel, last_update] {
+        std::string error;
+        const auto on_progress = [this,
+                                  last_update](const FileSys::Nup::PackProgress& progress) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now - *last_update < std::chrono::milliseconds(200)) {
+                return;
+            }
+            *last_update = now;
+            QMetaObject::invokeMethod(
+                this,
+                [this, progress] {
+                    if (!nup_progress) {
+                        return;
+                    }
+                    nup_progress->SetProgress(progress);
+                },
+                Qt::QueuedConnection);
+        };
+        const auto result =
+            FileSys::Nup::EditNupMetadata(archive, edit, &error, cancel.get(), on_progress);
+        QMetaObject::invokeMethod(
+            this,
+            [this, result, error] {
+                nup_running = false;
+                nup_source_path.clear();
+                game_list->SetNupConversionRunning(false);
+                if (nup_progress) {
+                    nup_progress->Finish();
+                    nup_progress->deleteLater();
+                    nup_progress = nullptr;
+                }
+                nup_cancel.reset();
+                switch (result) {
+                case FileSys::Nup::EditResult::Success:
+                    QMessageBox::information(this, tr("Edit Complete"),
+                                             tr("The NUP metadata was updated."));
+                    // The cached name and icon are keyed by title, so they must go; the rest is
+                    // one rescan instead of the full refresh.
+                    QtCommon::Game::ResetMetadata(false);
+                    game_list->RefreshGameDirectory();
+                    break;
+                case FileSys::Nup::EditResult::NoChange:
+                case FileSys::Nup::EditResult::Cancelled:
+                    break;
+                case FileSys::Nup::EditResult::InvalidSource:
+                case FileSys::Nup::EditResult::IoError:
+                    QMessageBox::critical(this, tr("Edit Failed"),
+                                          QString::fromStdString(error));
+                    break;
+                }
+            },
+            Qt::QueuedConnection);
+        return FileSys::Nup::PackResult::Success;
+    }));
 }
 
 void MainWindow::OnGameListCopyTID(u64 program_id) {
@@ -3469,6 +3894,10 @@ void MainWindow::OnConfigure() {
             &MainWindow::OnGameListRefresh);
 
     const auto result = configure_dialog.exec();
+    // "Edit on Window" in the look editor starts the on-window editor once Settings is closed
+    if (const QString edit_theme = ConstructLooks::TakeEditRequest(); !edit_theme.isEmpty()) {
+        QTimer::singleShot(0, this, [this, edit_theme] { StartLookEditor(edit_theme); });
+    }
     if (result != QDialog::Accepted && !UISettings::values.configuration_applied &&
         !UISettings::values.reset_to_defaults) {
         // Runs if the user hit Cancel or closed the window, and did not ever press the Apply button
@@ -4705,12 +5134,59 @@ static void AdjustLinkColor() {
         qApp->setPalette(new_pal);
 }
 
+void MainWindow::StartLookEditor(const QString& requested) {
+    if (look_editor) {
+        look_editor->raise();
+        return;
+    }
+    if (emulation_running) {
+        QMessageBox::information(this, tr("Edit Look"), tr("Stop the game first, then edit the look."));
+        return;
+    }
+    QString theme = requested.isEmpty() ? QString::fromStdString(UISettings::values.theme) : requested;
+    if (theme.isEmpty()) {
+        theme = QString::fromUtf8(UISettings::themes[size_t(UISettings::default_theme)].second);
+    }
+    ConstructLooks::Look look;
+    if (const auto found = ConstructLooks::LookForTheme(theme)) {
+        look = *found;
+    } else {
+        // a plain theme: start a new look that builds on it
+        look.base = ConstructLooks::BaseThemeFor(theme);
+        look.ribbons = look.base == QStringLiteral("construct");
+        const QString dir = ConstructLooks::LooksDir() + QLatin1Char('/');
+        QString name = tr("My look");
+        for (int n = 2; QFile::exists(dir + ConstructLooks::FileNameFor(name)) && n < 1000; ++n) {
+            name = tr("My look %1").arg(n);
+        }
+        look.name = name;
+        look.file_name = ConstructLooks::FileNameFor(name);
+    }
+    LookEditor::Targets targets;
+    targets.game_list = game_list;
+    targets.menu_ribbon = menu_ribbon;
+    targets.status_ribbon = status_ribbon;
+    look_editor = new LookEditor(this, targets, look, [this](bool saved, const ConstructLooks::Look& result) {
+        look_editor = nullptr;
+        if (saved) {
+            UISettings::values.theme = ConstructLooks::ThemeValueFor(result).toStdString();
+            config->SaveAllValues();
+        }
+        UpdateUITheme();
+    });
+}
+
 void MainWindow::UpdateUITheme() {
     const QString default_theme = QString::fromUtf8(UISettings::themes[size_t(UISettings::default_theme)].second);
     QString current_theme = QString::fromStdString(UISettings::values.theme);
 
     if (current_theme.isEmpty())
         current_theme = default_theme;
+    // Construct looks (look:<file>): icons and fall-backs follow the theme the look builds on.
+    const QString selected_theme = current_theme;
+    if (ConstructLooks::IsLookTheme(selected_theme)) {
+        current_theme = ConstructLooks::BaseThemeFor(selected_theme);
+    }
 
 #ifdef _WIN32
     QIcon::setThemeName(current_theme);
@@ -4742,9 +5218,12 @@ void MainWindow::UpdateUITheme() {
     QString theme_uri{QStringLiteral(":%1/style.qss").arg(current_theme)};
     QFile f(theme_uri);
     if (f.open(QFile::ReadOnly | QFile::Text)) {
-        QTextStream ts(&f);
-        qApp->setStyleSheet(ts.readAll());
-        setStyleSheet(ts.readAll());
+        f.close();
+        // A look recolours its base theme and adds its own rules; a plain theme is used as is.
+        const bool look_ok = ConstructLooks::LookForTheme(selected_theme).has_value();
+        qApp->setStyleSheet(ConstructLooks::StyleSheetFor(look_ok ? selected_theme : current_theme));
+        setStyleSheet({});
+        ConstructLooks::ApplyRibbonStyle(look_ok ? selected_theme : current_theme);
     } else {
         LOG_ERROR(Frontend, "Unable to set style \"{}\", stylesheet file not found",
                   UISettings::values.theme);

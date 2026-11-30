@@ -42,6 +42,9 @@ private:
     void RetranslateUI();
 
     void InitializeLanguageComboBox();
+    // Construct looks: built-in themes plus saved look files, and the look buttons.
+    void PopulateThemeCombo(const QString& select);
+    void SetupLookButtons();
     void InitializeIconSizeComboBox();
     void InitializeRowComboBoxes();
 

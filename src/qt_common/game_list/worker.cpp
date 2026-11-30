@@ -287,6 +287,20 @@ QList<QStandardItem*> MakeGameListEntry(const std::string& path, const std::stri
             return FormatPatchNameVersions(patch, loader, loader.IsRomFSUpdatable());
         });
 
+    // A NUP already carries its newest update: show its version from the container metadata.
+    FileSys::NACP nacp{};
+    if (file_type == Loader::FileType::NUP &&
+        loader.ReadControlData(nacp) == Loader::ResultStatus::Success) {
+        const std::string version_string = nacp.GetVersionString();
+        if (!version_string.empty()) {
+            if (!patch_versions.isEmpty()) {
+                patch_versions += QLatin1Char('\n');
+            }
+            patch_versions += QStringLiteral("Update (%1)").arg(
+                QString::fromStdString(version_string));
+        }
+    }
+
     u64 play_time = play_time_manager.GetPlayTime(program_id);
     return QList<QStandardItem*>{
         new GameListItemPath(FormatGameName(path), icon, QString::fromStdString(name),
@@ -427,7 +441,8 @@ void GameListWorker::ScanFileSystem(ScanTarget target, const std::string& dir_pa
 
         if (target == ScanTarget::PopulateGameList &&
             (file_type == Loader::FileType::XCI || file_type == Loader::FileType::XCZ ||
-             file_type == Loader::FileType::NSP || file_type == Loader::FileType::NSZ) &&
+             file_type == Loader::FileType::NSP || file_type == Loader::FileType::NSZ ||
+             file_type == Loader::FileType::NUP) &&
             !Loader::IsBootableGameContainer(file, file_type)) {
             return true;
         }
@@ -458,7 +473,14 @@ void GameListWorker::ScanFileSystem(ScanTarget target, const std::string& dir_pa
                 [[maybe_unused]] const auto res1 = app_loader->ReadIcon(icon);
 
                 std::string name = " ";
-                [[maybe_unused]] const auto res3 = app_loader->ReadTitle(name);
+                const auto res3 = app_loader->ReadTitle(name);
+                if ((res3 != Loader::ResultStatus::Success || name.empty() || name == " ") &&
+                    app_loader->GetFileType() == Loader::FileType::NUP) {
+                    // A NUP without title metadata: show the file name.
+                    name = QFileInfo(QString::fromStdString(physical_name))
+                               .completeBaseName()
+                               .toStdString();
+                }
 
                 const FileSys::PatchManager patch{id, system.GetFileSystemController(),
                                                   system.GetContentProvider()};

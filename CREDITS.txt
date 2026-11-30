@@ -10,6 +10,8 @@ Construct is made by birdman311.
   birdman311's own new files are under the MIT license, so anyone may reuse them in any project
   as long as this credit is kept:
     - src/yuzu/glyph_ribbon.h, src/yuzu/glyph_ribbon.cpp   (scrolling glyph ribbons)
+    - src/yuzu/construct_looks.*, src/yuzu/configuration/configure_look_dialog.*
+                                                       (custom looks / shareable look files)
     - tools/theme/*                                          (theme and art generators)
     - dist/qt_themes/construct/                              (theme, glyph alphabet and frame art)
   Copyright (c) 2026 birdman311. The MIT license text is in LICENSES/MIT.txt.
@@ -25,6 +27,9 @@ Built on
   yuzu            by the yuzu Emulator Project and contributors        GPL-2.0-or-later
   Citra           by the Citra Emulator Project (code yuzu grew from)  GPL-2.0-or-later
   dynarmic        ARM CPU recompiler, by MerryMage and contributors
+  NUP packages    .nup game package support (reader, loader, extract/convert/edit),
+                  by the Eden Emulator Project, taken from the Fritchii emulator
+                  GPL-3.0-or-later
   Thank you to everyone who worked on these projects. Construct would not exist without them.
 
 

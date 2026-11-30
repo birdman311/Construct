@@ -56,6 +56,7 @@ private:
     VirtualFile base;
 
     bool updatable;
+    bool is_nup{};
 
     ContentProvider& content_provider;
     Service::FileSystem::FileSystemController& filesystem_controller;

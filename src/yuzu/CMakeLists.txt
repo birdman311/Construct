@@ -220,6 +220,7 @@ add_executable(yuzu
     yuzu.rc
     migration_dialog.h migration_dialog.cpp
     migration_worker.h migration_worker.cpp
+    nup_dialogs.h nup_dialogs.cpp
     libqt_common.h libqt_common.cpp
 
     deps_dialog.cpp deps_dialog.h deps_dialog.ui
@@ -229,6 +230,10 @@ add_executable(yuzu
     ryujinx_dialog.h ryujinx_dialog.cpp ryujinx_dialog.ui
     main_window.h main_window.cpp main.ui
     glyph_ribbon.h glyph_ribbon.cpp
+    construct_looks.h construct_looks.cpp
+    construct_backdrop.h construct_backdrop.cpp
+    construct_look_editor.h construct_look_editor.cpp
+    configuration/configure_look_dialog.h configuration/configure_look_dialog.cpp
 
     configuration/system/new_user_dialog.h configuration/system/new_user_dialog.cpp configuration/system/new_user_dialog.ui
     configuration/system/profile_avatar_dialog.h configuration/system/profile_avatar_dialog.cpp
@@ -458,3 +463,9 @@ endif()
 target_link_libraries(yuzu PRIVATE OpenSSL::SSL OpenSSL::Crypto SDL3::SDL3)
 
 create_target_directory_groups(yuzu)
+
+# Construct: the public build (build-share) leaves the custom looks / Edit Look UI out.
+option(CONSTRUCT_NO_LOOKS "Leave custom looks out of the UI" OFF)
+if (CONSTRUCT_NO_LOOKS)
+    target_compile_definitions(yuzu PRIVATE CONSTRUCT_NO_LOOKS)
+endif()

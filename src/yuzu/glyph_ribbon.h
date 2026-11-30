@@ -21,11 +21,24 @@ public:
     enum class Place { MenuBar, StatusBar };
 
     explicit GlyphRibbon(Place place, QWidget* parent);
+    ~GlyphRibbon() override;
 
     // Stops the animation (e.g. while a game runs). The ribbon still shows its last frame.
     void SetPaused(bool paused);
     // Re-check whether the Construct theme is active and show or hide the ribbon.
     void RefreshTheme();
+
+    // Ribbon options from the current look (Construct looks). Applies to every ribbon right away.
+    struct Style {
+        bool top = true;            // the menu-bar ribbon is shown
+        bool bottom = true;         // the status-bar ribbon is shown
+        double speed = 26.0;        // pixels per second
+        QColor color{92, 232, 176}; // glyph colour
+        QStringList top_messages;    // own messages (empty = Construct's own)
+        QStringList bottom_messages;
+        bool secret_messages = true; // the rare gold hidden lines
+    };
+    static void SetStyle(const Style& style);
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;

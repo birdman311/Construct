@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "yuzu/configuration/configure_ui.h"
+#include "yuzu/configuration/configure_look_dialog.h"
+#include "yuzu/construct_looks.h"
 
 #include <array>
 #include <cstdlib>
@@ -15,7 +17,14 @@
 #include <QDirIterator>
 #include <QFileDialog>
 #include <QString>
+#include <QDesktopServices>
+#include <QDir>
+#include <QFile>
+#include <QHBoxLayout>
+#include <QMessageBox>
+#include <QPushButton>
 #include <QToolButton>
+#include <QUrl>
 #include <QVariant>
 
 #include "common/common_types.h"
@@ -95,10 +104,15 @@ ConfigureUi::ConfigureUi(Core::System& system_, QWidget* parent)
 
     InitializeLanguageComboBox();
 
+#ifdef CONSTRUCT_NO_LOOKS
+    // public build: the built-in themes only, no custom looks
     for (const auto& theme : UISettings::themes) {
-        ui->theme_combobox->addItem(QString::fromUtf8(theme.first),
-                                    QString::fromUtf8(theme.second));
+        ui->theme_combobox->addItem(QString::fromUtf8(theme.first), QString::fromUtf8(theme.second));
     }
+#else
+    PopulateThemeCombo(QString::fromStdString(UISettings::values.theme));
+    SetupLookButtons();
+#endif
 
     InitializeIconSizeComboBox();
     InitializeRowComboBoxes();
@@ -147,6 +161,119 @@ ConfigureUi::ConfigureUi(Core::System& system_, QWidget* parent)
 }
 
 ConfigureUi::~ConfigureUi() = default;
+
+void ConfigureUi::PopulateThemeCombo(const QString& select) {
+    ui->theme_combobox->clear();
+    for (const auto& theme : UISettings::themes) {
+        ui->theme_combobox->addItem(QString::fromUtf8(theme.first),
+                                    QString::fromUtf8(theme.second));
+    }
+    const auto looks = ConstructLooks::ListLooks();
+    if (!looks.isEmpty()) {
+        ui->theme_combobox->insertSeparator(ui->theme_combobox->count());
+    }
+    for (const auto& look : looks) {
+        const QString label = look.author.isEmpty()
+                                  ? tr("Look: %1").arg(look.name)
+                                  : tr("Look: %1 (by %2)").arg(look.name, look.author);
+        ui->theme_combobox->addItem(label, ConstructLooks::ThemeValueFor(look));
+    }
+    const int index = ui->theme_combobox->findData(select);
+    if (index >= 0) {
+        ui->theme_combobox->setCurrentIndex(index);
+    }
+}
+
+void ConfigureUi::SetupLookButtons() {
+    auto* row = new QWidget(this);
+    auto* layout = new QHBoxLayout(row);
+    layout->setContentsMargins(0, 0, 0, 0);
+    auto* customize = new QPushButton(tr("Customize..."), row);
+    auto* import = new QPushButton(tr("Import..."), row);
+    auto* export_button = new QPushButton(tr("Export..."), row);
+    auto* folder = new QPushButton(tr("Open Looks Folder"), row);
+    customize->setToolTip(tr("Make your own look (colours, glyph ribbons, extra style) and save it "
+                             "as a file you can share."));
+    import->setToolTip(tr("Add a look file (.constructlook) someone shared with you."));
+    export_button->setToolTip(tr("Save the selected look as a file to share."));
+    layout->addWidget(customize);
+    layout->addWidget(import);
+    layout->addWidget(export_button);
+    layout->addWidget(folder);
+    layout->addStretch(1);
+    // Under the theme menu, in the same group.
+    if (auto* group_layout = ui->theme_combobox->parentWidget()->layout()) {
+        group_layout->addWidget(row);
+    }
+
+    const auto selected = [this] {
+        return ui->theme_combobox->currentData().toString();
+    };
+
+    connect(customize, &QPushButton::clicked, this, [this, selected] {
+        const QString current = selected();
+        ConstructLooks::Look start;
+        if (const auto look = ConstructLooks::LookForTheme(current)) {
+            start = *look;
+        } else if (current != QStringLiteral("construct")) {
+            start.base = current;
+        }
+        ConfigureLookDialog dialog(start, QString::fromStdString(UISettings::values.theme), this);
+        if (dialog.exec() == QDialog::Accepted) {
+            PopulateThemeCombo(ConstructLooks::ThemeValueFor(dialog.SavedLook()));
+        }
+    });
+
+    connect(import, &QPushButton::clicked, this, [this] {
+        const QString path = QFileDialog::getOpenFileName(
+            this, tr("Import Look"), QString(),
+            tr("Construct looks (*%1)").arg(QString::fromLatin1(ConstructLooks::FileSuffix)));
+        if (path.isEmpty()) {
+            return;
+        }
+        auto look = ConstructLooks::LoadLook(path);
+        if (!look) {
+            QMessageBox::warning(this, tr("Import Look"),
+                                 tr("That file is not a Construct look, or it is damaged."));
+            return;
+        }
+        look->file_name = ConstructLooks::FileNameFor(look->name);
+        const QString target = ConstructLooks::LooksDir() + QLatin1Char('/') + look->file_name;
+        if (QFile::exists(target) &&
+            QMessageBox::question(this, tr("Import Look"),
+                                  tr("A look called \"%1\" already exists. Replace it?")
+                                      .arg(look->name)) != QMessageBox::Yes) {
+            return;
+        }
+        // Written fresh (not copied), so only the known look fields are kept.
+        if (!ConstructLooks::SaveLook(*look)) {
+            QMessageBox::warning(this, tr("Import Look"), tr("Could not add the look."));
+            return;
+        }
+        PopulateThemeCombo(ConstructLooks::ThemeValueFor(*look));
+    });
+
+    connect(export_button, &QPushButton::clicked, this, [this, selected] {
+        const auto look = ConstructLooks::LookForTheme(selected());
+        if (!look) {
+            QMessageBox::information(
+                this, tr("Export Look"),
+                tr("Pick one of your own looks in the theme menu first, or make one with "
+                   "Customize."));
+            return;
+        }
+        const QString path = QFileDialog::getSaveFileName(
+            this, tr("Export Look"), QDir::homePath() + QLatin1Char('/') + look->file_name,
+            tr("Construct looks (*%1)").arg(QString::fromLatin1(ConstructLooks::FileSuffix)));
+        if (!path.isEmpty() && !ConstructLooks::WriteLookFile(*look, path)) {
+            QMessageBox::warning(this, tr("Export Look"), tr("Could not save the file."));
+        }
+    });
+
+    connect(folder, &QPushButton::clicked, this, [] {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(ConstructLooks::LooksDir()));
+    });
+}
 
 void ConfigureUi::ApplyConfiguration() {
     UISettings::values.theme =

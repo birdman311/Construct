@@ -6,10 +6,12 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <optional>
 
 #include <filesystem>
+#include <QFutureWatcher>
 #include <QMainWindow>
 #include <QMessageBox>
 #include <QPushButton>
@@ -19,6 +21,7 @@
 
 #include "common/common_types.h"
 #include "common/settings_enums.h"
+#include "core/file_sys/nup_writer.h"
 #include "frontend_common/content_manager.h"
 #include "input_common/drivers/tas_input.h"
 #include "qt_common/config/qt_config.h"
@@ -62,6 +65,7 @@ class ConfigurePostProcessing;
 enum class GameListOpenTarget;
 enum class DumpRomFSTarget;
 class GameListPlaceholder;
+class NupProgressDialog;
 
 class QtAmiiboSettingsDialog;
 class QtControllerSelectorDialog;
@@ -125,6 +129,7 @@ enum class CabinetMode : u8;
 } // namespace Service::NFP
 
 class GlyphRibbon;
+class LookEditor;
 
 namespace Ui {
 class MainWindow;
@@ -354,6 +359,9 @@ private slots:
     void OnGameListSetPlayTime(u64 program_id);
     void OnGameListDumpRomFS(u64 program_id, const std::string& game_path, DumpRomFSTarget target);
     void OnGameListVerifyIntegrity(const std::string& game_path);
+    void OnGameListConvertToNup(const std::string& game_path);
+    void OnGameListExtractNup(const std::string& game_path);
+    void OnGameListEditNupMetadata(const std::string& game_path);
     void OnGameListCopyTID(u64 program_id);
     void OnGameListCreateShortcut(u64 program_id, const std::string& game_path,
                                   const QtCommon::Game::ShortcutTarget target);
@@ -395,6 +403,8 @@ private slots:
     void OnDataDialog();
     void OnToggleFilterBar();
     void OnToggleStatusBar();
+    // Construct: the on-window look editor (empty theme = the current one)
+    void StartLookEditor(const QString& theme = {});
     void OnTogglePerfOverlay();
 #ifdef HAS_RESHADE
     void OnPostProcessingShaders();
@@ -498,6 +508,13 @@ private:
 
     MultiplayerState* multiplayer_state = nullptr;
 
+    // NUP conversion, extraction and metadata edit (one at a time).
+    NupProgressDialog* nup_progress = nullptr;
+    QFutureWatcher<FileSys::Nup::PackResult> nup_watcher;
+    std::shared_ptr<std::atomic_bool> nup_cancel;
+    bool nup_running{};
+    std::string nup_source_path;
+
     GRenderWindow* render_window = nullptr;
     GameList* game_list = nullptr;
     LoadingScreen* loading_screen = nullptr;
@@ -516,6 +533,7 @@ private:
     QLabel* message_label = nullptr;
     GlyphRibbon* menu_ribbon = nullptr;
     GlyphRibbon* status_ribbon = nullptr;
+    LookEditor* look_editor = nullptr;
     QLabel* shader_building_label = nullptr;
     QLabel* res_scale_label = nullptr;
     QLabel* emu_speed_label = nullptr;
