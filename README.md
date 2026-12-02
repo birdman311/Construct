@@ -16,6 +16,8 @@ You can set the number of emulated CPU cores anywhere from 4 to 6. This helps in
 
 another feature is it Works with Switch 1 games too, just like the Eden emulator it's built on.
 
+Controller rumble in Switch 2 games: Construct supports the new Switch 2 vibration, which not every emulator does yet. It also no longer makes the game stutter, rumble used to freeze the game for a moment every time you got hit, so Construct now sends it from its own thread and the game keeps running smoothly.
+
 I also have added a custom ancient-style theme: dark stone, gold frames and teal glow. as well as An original glyph script that scrolls across the menu and status bars like a conveyor belt. The glyphs spell real messages, so try to find all the easter eggs i have hidden.
 
 another feature most emulators forget is displaying the real game size i know its a small feature but its still a feature
@@ -37,8 +39,7 @@ Linux
 
  Recommended settings
  RAM: 16 GB or more, plus extra virtual memory (page file) for Switch 2 games.
- Hyrule Warriors: Age of Imprisonment: Docked mode, GPU accuracy "Fast", resolution 2X. Keep the memory layout on the default setting.
- First runs are slow: expect some stutter the first time a game runs, while its shaders build.
+ Hyrule Warriors: Age of Imprisonment: Docked mode, GPU accuracy "Accurate" resolution 2X. Keep the memory layout on the default setting.
 
 Building from source (Windows)
 Needs Visual Studio 2022 (C++ workload), Qt 6.9 (MSVC 64-bit), the Vulkan SDK and CMake + Ninja.
