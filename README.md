@@ -46,6 +46,8 @@ Needs Visual Studio 2022 (C++ workload), Qt 6.9 (MSVC 64-bit), the Vulkan SDK an
 Edit the paths at the top of `configure.bat` and `build.bat` to match your PC, then run
 `configure.bat` once and `build.bat` to build `build\bin\construct.exe`.
 
+Note I would suggest a decent cpu for the best performance or else your game will stutters I am working on the problem now and am fixing the issue.
+
 License and credits
 Construct is free software under the GNU GPL v3 (see `LICENSE.txt`). MY own new parts
 (the theme, glyph art and scrolling glyph ribbons) are also available under the MIT license.
