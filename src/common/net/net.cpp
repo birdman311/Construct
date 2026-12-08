@@ -124,13 +124,21 @@ std::optional<Release> Release::FromJson(const nlohmann::json& json, const std::
     if (rel.tag.empty())
         return std::nullopt;
 
-    rel.title = json.value("name", rel.tag);
+    // GitHub sends null for a release without a title or notes.
+    const auto text_or = [&json](const char* key, const std::string& fallback) {
+        const auto it = json.find(key);
+        return it != json.end() && it->is_string() ? it->get<std::string>() : fallback;
+    };
+
+    rel.title = text_or("name", rel.tag);
+    if (rel.title.empty())
+        rel.title = rel.tag;
     rel.id = json.value("id", std::hash<std::string>{}(rel.title));
 
     rel.published = ParseIsoTimestamp(json.value("published_at", std::string{}));
     rel.prerelease = json.value("prerelease", false);
 
-    auto body = json.value("body", rel.title);
+    auto body = text_or("body", rel.title);
     boost::replace_all(body, "\\r", "");
     boost::replace_all(body, "\\n", "\n");
     rel.body = body;

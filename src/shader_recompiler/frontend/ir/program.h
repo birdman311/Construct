@@ -27,6 +27,8 @@ struct Program {
     u32 local_memory_size{};
     u32 shared_memory_size{};
     bool is_geometry_passthrough{};
+    /// Iterations a while(true) loop may run in total before the safety check ends it.
+    u32 endless_loop_limit{0x2000};
 };
 
 [[nodiscard]] std::string DumpProgram(const Program& program);

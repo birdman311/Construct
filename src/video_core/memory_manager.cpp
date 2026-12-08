@@ -514,6 +514,19 @@ void MemoryManager::FlushRegion(GPUVAddr gpu_addr, size_t size,
     MemoryOperation(gpu_addr, size, true, mapped_big, do_nothing, flush_short_pages);
 }
 
+void MemoryManager::FlushArgumentWindow(GPUVAddr gpu_addr, size_t size) const {
+    if (!IsMemoryDirty(gpu_addr, size, VideoCommon::CacheType::NoTextureCache)) {
+        return;
+    }
+    constexpr GPUVAddr window = 64 * 1024;
+    const GPUVAddr base = gpu_addr & ~(window - 1);
+    const GPUVAddr end = ((gpu_addr + size + window - 1) & ~(window - 1)) + window;
+    const size_t span = MaxContinuousRange(base, static_cast<size_t>(end - base));
+    if (span >= (gpu_addr - base) + size) {
+        FlushRegion(base, span, VideoCommon::CacheType::NoTextureCache);
+    }
+}
+
 bool MemoryManager::IsMemoryDirty(GPUVAddr gpu_addr, size_t size,
                                   VideoCommon::CacheType which) const {
     bool result = false;

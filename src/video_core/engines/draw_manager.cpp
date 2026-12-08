@@ -381,7 +381,8 @@ void Maxwell3D::DrawManager::ProcessDrawIndirect(Maxwell3D& maxwell3d) {
     UpdateTopology(maxwell3d);
     if (maxwell3d.ShouldExecute()) {
         auto& native = maxwell3d.GetNativeMacroEngine();
-        if (native.native_turing) {
+        if (native.native_turing && native.native_execution_failed) return;
+        if (native.native_turing && !indirect_state.convert_arrays) {
             static u64 skipped_indirect_draws = 0;
             if (skipped_indirect_draws++ < 8) {
                 LOG_WARNING(HW_GPU, "Native indirect draw not supported yet; skipping it");

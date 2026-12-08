@@ -87,6 +87,10 @@ public:
     std::array<std::uint64_t, 31> GetRegisters() const;
     /// Modify all general-purpose registers.
     void SetRegisters(const std::array<std::uint64_t, 31>& value);
+    /// Read X0-X7 in one call (syscall arguments).
+    void GetFirst8Registers(std::uint64_t* out) const;
+    /// Modify X0-X7 in one call (syscall results).
+    void SetFirst8Registers(const std::uint64_t* in);
 
     /// Read floating point and SIMD register.
     Vector GetVector(std::size_t index) const;

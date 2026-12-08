@@ -252,6 +252,10 @@ public:
         }
     }
 
+    u32 NumVertices() const {
+        return num_indices;
+    }
+
     void BindBuffer(u32 first) {
         const VkIndexType index_type_ = index_type;
         const size_t sub_first_offset = static_cast<size_t>(first % 4) * GetQuadsNum(num_indices);
@@ -367,6 +371,8 @@ BufferCacheRuntime::BufferCacheRuntime(const Device& device_, MemoryAllocator& m
       staging_pool{staging_pool_}, guest_descriptor_queue{guest_descriptor_queue_},
       quad_index_pass(device, scheduler, descriptor_pool, staging_pool,
                       compute_pass_descriptor_queue),
+      indirect_arrays_pass(device, scheduler, descriptor_pool, staging_pool,
+                           compute_pass_descriptor_queue),
       multi_range_buffers(device_) {
     const VkDriverIdKHR driver_id = device.GetDriverID();
     limit_dynamic_storage_buffers = driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY ||
@@ -633,6 +639,27 @@ void BufferCacheRuntime::BindQuadIndexBuffer(PrimitiveTopology topology, u32 fir
         quad_strip_index_buffer->UpdateBuffer(first + count);
         quad_strip_index_buffer->BindBuffer(first);
     }
+}
+
+void BufferCacheRuntime::ConvertIndirectArrays(Buffer& buffer, u32 offset, bool quads,
+                                               u32 index_limit) {
+    auto mode = IndirectArraysPass::Mode::Arrays;
+    u32 limit = 1U << 26;
+    if (index_limit != 0) {
+        mode = IndirectArraysPass::Mode::Indexed;
+        limit = index_limit;
+    } else if (quads) {
+        mode = IndirectArraysPass::Mode::Quads;
+        // Covers every plausible GPU-computed count; the conversion drops draws past it.
+        static constexpr u32 MIN_QUAD_VERTICES = 1U << 18;
+        quad_array_index_buffer->UpdateBuffer(MIN_QUAD_VERTICES);
+        quad_array_index_buffer->BindBuffer(0);
+        limit = quad_array_index_buffer->NumVertices();
+    }
+    buffer.MarkUsage(offset, (index_limit != 0 ? 5 : 4) * sizeof(u32));
+    const auto [handle, converted_offset] =
+        indirect_arrays_pass.Convert(buffer.Handle(), offset, mode, limit);
+    converted_indirect = {handle, converted_offset, mode != IndirectArraysPass::Mode::Arrays};
 }
 
 void BufferCacheRuntime::BindVertexBuffer(u32 index, VkBuffer buffer, u32 offset, u32 size, u32 stride) {

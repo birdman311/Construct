@@ -142,7 +142,7 @@ void DynarmicCallbacks64::AddTicks(u64 ticks) {
     // if not all cores are doing a similar amount of work. Instead of doing this, we should
     // device a way so that timing is consistent across all cores without increasing the ticks 4
     // times.
-    u64 amortized_ticks = ticks / Core::Hardware::NUM_CPU_CORES;
+    u64 amortized_ticks = ticks / Core::Hardware::ActiveCpuCores();
     // Always execute at least one tick.
     amortized_ticks = std::max<u64>(amortized_ticks, 1);
     m_parent.m_system.CoreTiming().AddTicks(amortized_ticks);
@@ -365,15 +365,12 @@ u32 ArmDynarmic64::GetSvcNumber() const {
 }
 
 void ArmDynarmic64::GetSvcArguments(std::span<uint64_t, 8> args) const {
-    Dynarmic::A64::Jit const& j = *m_jit;
-    for (size_t i = 0; i < 8; i++)
-        args[i] = j.GetRegister(i);
+    // One call instead of eight: the per-register calls showed up in fight profiles.
+    m_jit->GetFirst8Registers(args.data());
 }
 
 void ArmDynarmic64::SetSvcArguments(std::span<const uint64_t, 8> args) {
-    Dynarmic::A64::Jit& j = *m_jit;
-    for (size_t i = 0; i < 8; i++)
-        j.SetRegister(i, args[i]);
+    m_jit->SetFirst8Registers(args.data());
 }
 
 const Kernel::DebugWatchpoint* ArmDynarmic64::HaltedWatchpoint() const {

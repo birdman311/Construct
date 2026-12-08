@@ -10,6 +10,10 @@
 #include <boost/algorithm/string/split.hpp>
 #endif
 
+#include <charconv>
+#include <string_view>
+#include <vector>
+
 #include <fmt/format.h>
 #include "common/net/net.h"
 #include "common/scm_rev.h"
@@ -17,11 +21,33 @@
 
 #include "common/logging.h"
 
+#ifndef NIGHTLY_BUILD
+// The numbers of a version or tag: "Construct-1.10" gives {1, 10}.
+static std::vector<int> VersionNumbers(std::string_view text) {
+    std::vector<int> numbers;
+    const char* it = text.data();
+    const char* const end = it + text.size();
+    while (it != end) {
+        int value = 0;
+        const auto [next, error] = *it >= '0' && *it <= '9' ? std::from_chars(it, end, value)
+                                                            : std::from_chars_result{it + 1, {}};
+        if (error != std::errc{})
+            return {};
+        if (*it >= '0' && *it <= '9')
+            numbers.push_back(value);
+        it = next;
+    }
+    while (!numbers.empty() && numbers.back() == 0)
+        numbers.pop_back(); // 2.0 is the same version as 2
+    return numbers;
+}
+#endif
+
 std::optional<Common::Net::Release> UpdateChecker::GetUpdate() {
     const auto latest = Common::Net::GetLatestRelease();
     if (!latest) return std::nullopt;
 
-    LOG_INFO(Frontend, "Received update {}", latest->title);
+    LOG_INFO(Frontend, "Latest release is {}, this is {}", latest->tag, Common::g_construct_version);
 
 #ifdef NIGHTLY_BUILD
     std::vector<std::string> result;
@@ -37,13 +63,13 @@ std::optional<Common::Net::Release> UpdateChecker::GetUpdate() {
         return std::nullopt;
 
     const std::string build = result[0];
-#else
-    const std::string tag = latest->tag;
-    const std::string build = Common::g_build_version;
-#endif
-
     if (tag != build)
         return latest;
+#else
+    // Only a higher number is an update, so a build newer than the last release stays quiet.
+    if (VersionNumbers(latest->tag) > VersionNumbers(Common::g_construct_version))
+        return latest;
+#endif
 
     return std::nullopt;
 }

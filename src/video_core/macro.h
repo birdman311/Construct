@@ -249,6 +249,10 @@ struct MacroEngine {
     bool native_turing{};
     bool native_execution_failed{};
     u32 native_write_offset{};
+    /// Draws an NVN2 array draw macro whose arguments the GPU wrote without reading them back.
+    bool TryNativeIndirectArrays(Core::System& system, Engines::Maxwell3D& maxwell3d, u32 method,
+                                 std::span<const u32> parameters);
+
     std::array<u32, 0x3000> native_code{};
     TuringMacroInterpreter native_interpreter;
 

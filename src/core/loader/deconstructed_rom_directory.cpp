@@ -340,7 +340,7 @@ AppLoader_DeconstructedRomDirectory::LoadResult AppLoader_DeconstructedRomDirect
 
         next_load_addr = *tentative_next_load_addr;
         modules.insert_or_assign(load_addr, module);
-        LOG_DEBUG(Loader, "loaded module {} @ {:#x}", module, load_addr);
+        LOG_INFO(Loader, "loaded module {} @ {:#x} - {:#x}", module, load_addr, next_load_addr);
     }
 
     is_loaded = true;

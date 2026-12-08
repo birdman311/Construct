@@ -2297,6 +2297,10 @@ void MainWindow::OnEmulationStopped() {
     Settings::RestoreGlobalState(QtCommon::system->IsPoweredOn());
     QtCommon::system->HIDCore().ReloadInputDevices();
     UpdateStatusButtons();
+
+#ifdef ENABLE_UPDATE_CHECKER
+    QTimer::singleShot(0, this, &MainWindow::ShowUpdateNotice);
+#endif
 }
 
 void MainWindow::ShutdownGame() {
@@ -4528,12 +4532,20 @@ void MainWindow::OnCaptureScreenshot() {
 
 #ifdef ENABLE_UPDATE_CHECKER
 void MainWindow::OnEmulatorUpdateAvailable() {
-    std::optional<Common::Net::Release> version = update_future.result();
-    if (!version)
+    pending_update = update_future.result();
+    ShowUpdateNotice();
+}
+
+void MainWindow::ShowUpdateNotice() {
+    // Never over a running game: it waits until the game is closed.
+    if (!pending_update || emulation_running || !isVisible())
         return;
 
-    UpdateDialog dialog(version.value(), this);
-    dialog.exec();
+    auto* const dialog = new UpdateDialog(*pending_update, this);
+    pending_update.reset();
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    connect(dialog, &QDialog::finished, this, &MainWindow::OnSaveConfig);
+    dialog->show();
 }
 #endif
 

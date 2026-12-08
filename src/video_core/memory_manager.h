@@ -135,6 +135,10 @@ public:
     GPUVAddr MapSparse(GPUVAddr gpu_addr, std::size_t size, bool is_big_pages = true);
     void Unmap(GPUVAddr gpu_addr, std::size_t size);
 
+    /// Flushes GPU-written buffer data at an address together with the 64 KiB windows around it,
+    /// so neighbouring draw arguments share one wait for the host GPU.
+    void FlushArgumentWindow(GPUVAddr gpu_addr, size_t size) const;
+
     void FlushRegion(GPUVAddr gpu_addr, size_t size,
                      VideoCommon::CacheType which = VideoCommon::CacheType::All) const;
 

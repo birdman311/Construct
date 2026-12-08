@@ -264,17 +264,7 @@ void Maxwell3D::RefreshParametersImpl() {
                 // only these few words made every following draw wait for the whole GPU again
                 // (Scheduler::Finish per draw: ~half of the GPU thread's time in fights). When
                 // they are GPU-written, take the whole surrounding window in that one wait.
-                const size_t bytes = sizeof(u32) * segment.count;
-                if (memory_manager.IsMemoryDirty(segment.address, bytes,
-                                                 VideoCommon::CacheType::NoTextureCache)) {
-                    constexpr GPUVAddr window = 64 * 1024;
-                    const GPUVAddr base = segment.address & ~(window - 1);
-                    const GPUVAddr end = ((segment.address + bytes + window - 1) & ~(window - 1)) + window;
-                    const size_t span = memory_manager.MaxContinuousRange(base, static_cast<size_t>(end - base));
-                    if (span >= (segment.address - base) + bytes) {
-                        memory_manager.FlushRegion(base, span, VideoCommon::CacheType::NoTextureCache);
-                    }
-                }
+                memory_manager.FlushArgumentWindow(segment.address, sizeof(u32) * segment.count);
             }
             memory_manager.ReadBlock(segment.address, &macro_params[current_index],
                                      sizeof(u32) * segment.count,

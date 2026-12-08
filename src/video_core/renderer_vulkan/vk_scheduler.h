@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <functional>
@@ -18,6 +19,7 @@
 #include "common/common_types.h"
 #include "common/polyfill_thread.h"
 #include "common/settings.h"
+#include "video_core/renderer_vulkan/vk_job_timer.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
@@ -175,7 +177,30 @@ public:
         return *master_semaphore;
     }
 
+    /// Null unless GPU times are on. Use it only inside recorded commands.
+    [[nodiscard]] JobTimer* GetJobTimer() const noexcept {
+        return job_timer.get();
+    }
+
+    [[nodiscard]] VkExtent2D CurrentRenderArea() const noexcept {
+        return state.render_area;
+    }
+
     std::mutex submit_mutex;
+
+    /// Freeze recorder (CONSTRUCT_STALL_LOG): logs a step that blocked for a long time.
+    class StallTimer {
+    public:
+        explicit StallTimer(const char* name_);
+        ~StallTimer();
+        /// Marks that the lock was taken, to tell waiting for it from the work itself.
+        void Locked();
+
+    private:
+        const char* name;
+        std::chrono::steady_clock::time_point begin{};
+        std::chrono::steady_clock::time_point locked{};
+    };
 
 private:
     class Command {
@@ -308,6 +333,7 @@ private:
 
     std::unique_ptr<MasterSemaphore> master_semaphore;
     std::unique_ptr<CommandPool> command_pool;
+    std::unique_ptr<JobTimer> job_timer;
 
     VideoCommon::QueryCacheBase<QueryCacheParams>* query_cache = nullptr;
 

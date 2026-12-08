@@ -18,6 +18,7 @@
 #include "common/string_util.h"
 #include "core/arm/exclusive_monitor.h"
 #include "core/core.h"
+#include "core/hardware_properties.h"
 
 #include "launch_timestamp_cache.h"
 #include "core/core_timing.h"
@@ -353,6 +354,15 @@ struct System::Impl {
                                                   : Common::WallClock::CNTFRQ;
             Common::g_wall_clock.SetGuestCNTFRQ(cntfrq);
             LOG_INFO(Core, "Guest counter frequency: {} Hz", cntfrq);
+        }
+
+        // Emulated CPU cores: the "cpu_cores" setting (4-6) for Switch 2 programs; Switch 1
+        // programs always get the console's 4.
+        if (is_application) {
+            Core::Hardware::SetActiveCpuCores(
+                switch2_program ? Settings::values.cpu_cores.GetValue()
+                                : Core::Hardware::SWITCH1_CPU_CORES);
+            LOG_INFO(Core, "Emulated CPU cores: {}", Core::Hardware::ActiveCpuCores());
         }
 
         InitializeKernel(system);

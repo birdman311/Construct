@@ -2519,7 +2519,13 @@ void Call(Core::System& system, u32 imm) {
         Call32(system, imm, args);
     }
     if (Core::LaunchLog::Active()) {
-        Core::LaunchLog::RecordSvc(imm, in_args, args);
+        // RecordSvc only writes failures and a few detailed calls; filter here so the
+        // common successful syscall (yield, wait, signal) skips the logging path.
+        const u32 svc_result = static_cast<u32>(args[0]);
+        if (imm == 0x01 || imm == 0x08 || imm == 0x29 || imm == 0x2C || imm == 0x2D ||
+            imm == 0x80 || (svc_result != 0 && Core::LaunchLog::detail::ReturnsResult(imm))) {
+            Core::LaunchLog::RecordSvc(imm, in_args, args);
+        }
         if (Core::LaunchLog::TakeDumpRequest()) {
             Core::LaunchLog::DumpThreads(kernel, "frames stopped");
         }

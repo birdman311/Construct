@@ -19,7 +19,7 @@ namespace {
 bool IsValidVirtualCoreId(const KProcess& process, int32_t core_id) {
     // Extended processes use the kernel's existing virtual-core mapping.
     const auto core_count = process.UsesPAuthReturns() ? Core::Hardware::NumVirtualCores
-                                                     : Core::Hardware::NUM_CPU_CORES;
+                                                     : Core::Hardware::SWITCH1_CPU_CORES;
     return 0 <= core_id && core_id < static_cast<int32_t>(core_count);
 }
 

@@ -392,7 +392,9 @@ void PresentManager::DiscardFrame(Frame* frame) {
         .pSignalSemaphores = nullptr,
     };
 
+    Scheduler::StallTimer timer{"present submit"};
     std::scoped_lock submit_lock{scheduler.submit_mutex};
+    timer.Locked();
     void(device.GetGraphicsQueue().Submit(submit_info, *frame->present_done));
 }
 
@@ -567,7 +569,9 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
 
     // Submit the image copy/blit to the swapchain
     {
+        Scheduler::StallTimer timer{"present copy submit"};
         std::scoped_lock submit_lock{scheduler.submit_mutex};
+        timer.Locked();
         switch (const VkResult result =
                     device.GetGraphicsQueue().Submit(submit_info, *frame->present_done)) {
         case VK_SUCCESS:

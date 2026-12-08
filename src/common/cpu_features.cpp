@@ -217,7 +217,11 @@ const CPUCaps g_cpu_caps = [] {
         // The CPU model can be detected to use the values from turbostat
         // https://github.com/torvalds/linux/blob/master/tools/power/x86/turbostat/turbostat.c#L5569
         // but it's easier to just estimate the TSC tick rate for these cases.
-        if (caps.tsc_crystal_ratio_denominator) {
+        // Client Skylake-family CPUs (e.g. i7-10700K) report a ratio but a crystal frequency
+        // of 0, which gave a TSC frequency of 0 and made every clock read fall back to the
+        // much slower steady_clock (QueryPerformanceCounter). Estimate it in that case too.
+        if (caps.tsc_crystal_ratio_denominator && caps.tsc_crystal_ratio_numerator &&
+            caps.crystal_frequency) {
             caps.tsc_frequency = u64(caps.crystal_frequency)
                 * caps.tsc_crystal_ratio_numerator / caps.tsc_crystal_ratio_denominator;
         } else {

@@ -10,6 +10,8 @@
 #include <cstdlib>
 #include <array>
 #include <bit>
+#include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -244,6 +246,15 @@ public:
 
     void DownloadMemory(DAddr device_addr, u64 size);
 
+    /// Call with the cache mutex held, before a write or invalidation of guest memory: waits while
+    /// DownloadMemory has the mutex released and is about to store GPU data to the same pages.
+    template <typename Lock>
+    void WaitForInFlightDownload(Lock& lock, DAddr device_addr, u64 size) {
+        while (device_addr < in_flight_end && in_flight_start < device_addr + size) {
+            in_flight_cv.wait(lock);
+        }
+    }
+
     std::optional<VideoCore::RasterizerDownloadArea> GetFlushArea(DAddr device_addr, u64 size);
 
     /// A guest CPU read of [device_addr, device_addr + size) that reached the rasterizer: learns
@@ -354,6 +365,13 @@ public:
     }
 
     std::recursive_mutex mutex;
+
+private:
+    std::condition_variable_any in_flight_cv;
+    DAddr in_flight_start{};
+    DAddr in_flight_end{};
+
+public:
     Runtime& runtime;
     bool any_buffer_uploaded = false;
 
@@ -478,7 +496,11 @@ private:
 
     void DownloadBufferMemory(Buffer& buffer_id);
 
-    void DownloadBufferMemory(Buffer& buffer_id, DAddr device_addr, u64 size);
+    void DownloadBufferMemory(Buffer& buffer_id, DAddr device_addr, u64 size,
+                              bool release_mutex = false);
+
+    /// Waits for the host GPU, with the cache mutex released when that is safe.
+    void FinishDownload(DAddr device_addr, u64 size, bool release_mutex);
 
     void DeleteBuffer(BufferId buffer_id, bool do_not_mark = false);
 

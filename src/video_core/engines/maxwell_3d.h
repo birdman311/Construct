@@ -3076,6 +3076,10 @@ public:
             size_t buffer_size;
             size_t max_draw_counts;
             size_t stride;
+            /// Native (NVN2) array draw: arguments go through the host conversion pass.
+            bool convert_arrays{};
+            /// Guest indices an indexed converted draw may use; draws past it are dropped.
+            u32 index_limit{};
         };
         void ProcessMethodCall(Maxwell3D& maxwell3d, u32 method, u32 argument);
         void Clear(Maxwell3D& maxwell3d, u32 layer_count);
@@ -3193,6 +3197,10 @@ public:
             base += segment.count;
         }
         return 0;
+    }
+
+    const MemoryManager& GetMemoryManager() const {
+        return memory_manager;
     }
 
     /// Device address of a macro parameter, 0 if it has none (diagnostics).

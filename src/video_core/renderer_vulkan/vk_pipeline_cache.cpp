@@ -1092,6 +1092,16 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
                     max_shared_memory / 1024);
         program.shared_memory_size = max_shared_memory;
     }
+    // Hyrule Warriors: Age of Imprisonment's particle shaders loop over an effect's modules, with
+    // the module count read from a texture buffer. A junk count ran the huge loop body until the
+    // loop safety limit: ~150 ms of GPU time for a single work group.
+    static constexpr std::array<u64, 8> PARTICLE_SHADERS{
+        0x3c81837dbe1159cfULL, 0x187bbb157f5bb3faULL, 0xd611b99171d51644ULL, 0xcd7f5f400ff9f156ULL,
+        0x51c0621375f7f5b7ULL, 0x4e8b92c172889810ULL, 0xcb6c96689c9738a0ULL, 0xe92d4fe43b5fba08ULL,
+    };
+    if (std::ranges::find(PARTICLE_SHADERS, key.unique_hash) != PARTICLE_SHADERS.end()) {
+        program.endless_loop_limit = 256;
+    }
     const std::vector<u32> code{EmitSPIRV(profile, program)};
     device.SaveShader(code);
     vk::ShaderModule spv_module{BuildShader(device, code)};

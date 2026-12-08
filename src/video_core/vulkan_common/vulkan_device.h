@@ -712,6 +712,11 @@ FN_MAX_LIMIT_LIST
         return extensions.subgroup_size_control;
     }
 
+    /// Nanoseconds per GPU timestamp tick.
+    float GetTimestampPeriod() const {
+        return properties.properties.limits.timestampPeriod;
+    }
+
     /// Returns true if vkResetQueryPool (host-side query reset) is supported.
     bool IsHostQueryResetSupported() const {
         return features.host_query_reset.hostQueryReset != VK_FALSE;

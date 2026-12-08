@@ -19,6 +19,7 @@
 #include <limits>
 #include <map>
 #include <span>
+#include <thread>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -905,13 +906,23 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
     }
 }
 
+JobTimer::Job RasterizerVulkan::MakeDrawJob(JobTimer::Kind kind, u32 vertices, u32 instances) const {
+    if (!scheduler.GetJobTimer()) {
+        return {};
+    }
+    const auto& hashes = pipeline_cache.CurrentGraphicsShaderHashes();
+    const VkExtent2D area = scheduler.CurrentRenderArea();
+    return {kind, vertices, instances, (area.width << 16) | (area.height & 0xffff), hashes[1], hashes[5]};
+}
+
 void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
     PrepareDraw(is_indexed, [this, is_indexed, instance_count] {
         const auto& draw_state = maxwell3d->draw_manager.draw_state;
         const u32 num_instances{instance_count};
         const DrawParams draw_params{MakeDrawParams(draw_state, num_instances, is_indexed)};
 
-        scheduler.Record([draw_params](vk::CommandBuffer cmdbuf) {
+        const auto job = MakeDrawJob(JobTimer::Kind::Draw, draw_params.num_vertices, draw_params.num_instances);
+        scheduler.Record([draw_params, job, timer = scheduler.GetJobTimer()](vk::CommandBuffer cmdbuf) {
             if (draw_params.is_indexed) {
                 cmdbuf.DrawIndexed(draw_params.num_vertices, draw_params.num_instances,
                                    draw_params.first_index, draw_params.base_vertex,
@@ -919,6 +930,9 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
             } else {
                 cmdbuf.Draw(draw_params.num_vertices, draw_params.num_instances,
                             draw_params.base_vertex, draw_params.base_instance);
+            }
+            if (timer) {
+                timer->Mark(cmdbuf, job);
             }
         });
 
@@ -942,6 +956,21 @@ void RasterizerVulkan::DrawIndirect() {
     const auto& params = maxwell3d->draw_manager.indirect_state;
     buffer_cache.SetDrawIndirect(&params);
     PrepareDraw(params.is_indexed, [this, &params] {
+        if (params.convert_arrays) {
+            const auto job = MakeDrawJob(JobTimer::Kind::DrawIndirect, 0, 0);
+            scheduler.Record([args = buffer_cache_runtime.GetConvertedIndirect(), job,
+                              timer = scheduler.GetJobTimer()](vk::CommandBuffer cmdbuf) {
+                if (args.is_indexed) {
+                    cmdbuf.DrawIndexedIndirect(args.buffer, args.offset, 1, 0);
+                } else {
+                    cmdbuf.DrawIndirect(args.buffer, args.offset, 1, 0);
+                }
+                if (timer) {
+                    timer->Mark(cmdbuf, job);
+                }
+            });
+            return;
+        }
         const auto indirect_buffer = buffer_cache.GetDrawIndirectBuffer();
         const auto& buffer = indirect_buffer.first;
         const auto& offset = indirect_buffer.second;
@@ -1379,11 +1408,18 @@ void RasterizerVulkan::DispatchCompute() {
                                    0, INDIRECT_BARRIER);
         });
         scheduler.Record([pipeline, indirect_buffer = buffer->Handle(),
-                          indirect_offset = offset](vk::CommandBuffer cmdbuf) {
+                          indirect_offset = offset, compute_hash,
+                          timer = scheduler.GetJobTimer()](vk::CommandBuffer cmdbuf) {
             if (!pipeline->IsBound()) {
                 return;
             }
+            if (timer) {
+                timer->Mark(cmdbuf, {.kind = JobTimer::Kind::Other});
+            }
             cmdbuf.DispatchIndirect(indirect_buffer, indirect_offset);
+            if (timer) {
+                timer->Mark(cmdbuf, {JobTimer::Kind::DispatchIndirect, 0, 0, 0, compute_hash, 0});
+            }
         });
         scheduler.MarkComputeWrites();
         return;
@@ -1403,11 +1439,17 @@ void RasterizerVulkan::DispatchCompute() {
     };
     scheduler.Record([](vk::CommandBuffer cmdbuf) { cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                0, READ_BARRIER); });
-    scheduler.Record([pipeline, dim](vk::CommandBuffer cmdbuf) {
+    scheduler.Record([pipeline, dim, compute_hash, timer = scheduler.GetJobTimer()](vk::CommandBuffer cmdbuf) {
         if (!pipeline->IsBound()) {
             return;
         }
+        if (timer) {
+            timer->Mark(cmdbuf, {.kind = JobTimer::Kind::Other});
+        }
         cmdbuf.Dispatch(dim[0], dim[1], dim[2]);
+        if (timer) {
+            timer->Mark(cmdbuf, {JobTimer::Kind::Dispatch, dim[0], dim[1], dim[2], compute_hash, 0});
+        }
     });
     scheduler.MarkComputeWrites();
 
@@ -1519,7 +1561,8 @@ void RasterizerVulkan::InvalidateRegion(DAddr addr, u64 size, VideoCommon::Cache
         texture_cache.WriteMemory(addr, size);
     }
     if ((True(which & VideoCommon::CacheType::BufferCache))) {
-        std::scoped_lock lock{buffer_cache.mutex};
+        std::unique_lock lock{buffer_cache.mutex};
+        buffer_cache.WaitForInFlightDownload(lock, addr, size);
         buffer_cache.WriteMemory(addr, size);
     }
     if ((True(which & VideoCommon::CacheType::QueryCache))) {
@@ -1538,8 +1581,9 @@ void RasterizerVulkan::InnerInvalidation(std::span<const std::pair<DAddr, std::s
         }
     }
     {
-        std::scoped_lock lock{buffer_cache.mutex};
+        std::unique_lock lock{buffer_cache.mutex};
         for (const auto& [addr, size] : sequences) {
+            buffer_cache.WaitForInFlightDownload(lock, addr, size);
             buffer_cache.WriteMemory(addr, size);
         }
     }
@@ -1554,7 +1598,8 @@ void RasterizerVulkan::InnerInvalidation(std::span<const std::pair<DAddr, std::s
 bool RasterizerVulkan::OnCPUWrite(DAddr addr, u64 size) {
     DEBUG_ASSERT(addr != 0 || size != 0);
     {
-        std::scoped_lock lock{buffer_cache.mutex};
+        std::unique_lock lock{buffer_cache.mutex};
+        buffer_cache.WaitForInFlightDownload(lock, addr, size);
         if (buffer_cache.OnCPUWrite(addr, size)) {
             return true;
         }
@@ -1577,7 +1622,8 @@ void RasterizerVulkan::OnCacheInvalidation(DAddr addr, u64 size) {
         texture_cache.WriteMemory(addr, size);
     }
     {
-        std::scoped_lock lock{buffer_cache.mutex};
+        std::unique_lock lock{buffer_cache.mutex};
+        buffer_cache.WaitForInFlightDownload(lock, addr, size);
         buffer_cache.WriteMemory(addr, size);
     }
     pipeline_cache.InvalidateRegion(addr, size);
@@ -1586,7 +1632,17 @@ void RasterizerVulkan::OnCacheInvalidation(DAddr addr, u64 size) {
 bool RasterizerVulkan::TryCacheInvalidation(DAddr addr, u64 size) {
     if (addr == 0 || size == 0) return true;
     {
-        std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
+        std::unique_lock lock{buffer_cache.mutex};
+        buffer_cache.WaitForInFlightDownload(lock, addr, size);
+        std::unique_lock texture_lock{texture_cache.mutex, std::try_to_lock};
+        while (!texture_lock.owns_lock()) {
+            // Never hold one cache mutex while blocking on the other.
+            lock.unlock();
+            std::this_thread::yield();
+            lock.lock();
+            buffer_cache.WaitForInFlightDownload(lock, addr, size);
+            texture_lock.try_lock();
+        }
         if (buffer_cache.IsRegionGpuModified(addr, size)) return false;
         texture_cache.WriteMemory(addr, size);
         buffer_cache.WriteMemory(addr, size);
@@ -1605,7 +1661,8 @@ void RasterizerVulkan::UnmapMemory(DAddr addr, u64 size) {
         texture_cache.UnmapMemory(addr, size);
     }
     {
-        std::scoped_lock lock{buffer_cache.mutex};
+        std::unique_lock lock{buffer_cache.mutex};
+        buffer_cache.WaitForInFlightDownload(lock, addr, size);
         buffer_cache.WriteMemory(addr, size);
     }
     pipeline_cache.OnCacheInvalidation(addr, size);

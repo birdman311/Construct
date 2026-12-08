@@ -12,14 +12,25 @@
 
 #include "dynarmic/backend/x64/perf_map.h"
 #include "common/common_types.h"
-#if defined(__linux__) && !defined(__ANDROID__)
+#if (defined(__linux__) && !defined(__ANDROID__)) || defined(_WIN32)
 #    include <cstdio>
 #    include <cstdlib>
 #    include <mutex>
-#    include <sys/types.h>
-#    include <unistd.h>
+#    if defined(_WIN32)
+#        include <process.h>
+#        define getpid _getpid
+using pid_t = int;
+#    else
+#        include <sys/types.h>
+#        include <unistd.h>
+#    endif
 
 namespace Dynarmic::Backend::X64 {
+
+bool PerfMapEnabled() {
+    static const bool enabled = std::getenv("PERF_BUILDID_DIR") != nullptr;
+    return enabled;
+}
 
 namespace {
 std::mutex mutex;
@@ -72,9 +83,14 @@ void PerfMapClear() {
         return;
     }
 
+#if defined(_WIN32)
+    // Every core's JIT shares this file, so don't truncate it; later lines win.
+    std::fputs("# clear\n", file);
+#else
     std::fclose(file);
     file = nullptr;
     OpenFile();
+#endif
 }
 
 }  // namespace Dynarmic::Backend::X64

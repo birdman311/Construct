@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <bit>
 #include <cstdlib>
 #include <unordered_set>
 #include <cstring>
@@ -27,6 +28,12 @@
 #include "common/container_hash.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/engines/maxwell_3d.h"
+#include <chrono>
+#include <cstdlib>
+#include <map>
+#include "common/container/unordered_map.h"
+#include "common/settings.h"
+#include "video_core/memory_manager.h"
 #include "video_core/dirty_flags.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/macro.h"
@@ -1341,9 +1348,263 @@ static void Dump(u64 hash, std::span<const u32> code, bool decompiled = false) {
     macro_file.write(reinterpret_cast<const char*>(code.data()), code.size_bytes());
 }
 
+namespace {
+
+/// Counts how macros got arguments from memory, logged every 5 s with CONSTRUCT_STALL_LOG.
+struct ArgumentStats {
+    u64 indirect{}, indexed{}, clean{}, unlearned{}, rejected{};
+    std::map<u64, u64> other;
+    std::map<std::string, u64> reasons;
+    std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+
+    void Tick() {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last < std::chrono::seconds(5)) {
+            return;
+        }
+        std::string text;
+        for (const auto& [key, count] : other) {
+            text += fmt::format(" {:#x}/topology {}: {}", key >> 32, key & 0xffffffff, count);
+        }
+        for (const auto& [reason, count] : reasons) {
+            text += fmt::format(" [rejected for {}: {}]", reason, count);
+        }
+        LOG_INFO(HW_GPU, "Draw arguments in 5 s: {} indirect, {} indexed, {} clean, {} first seen, {} rejected; "
+                 "GPU-written for other macros:{}", indirect, indexed, clean, unlearned, rejected, text);
+        *this = {};
+    }
+};
+
+// Learned per argument address: what the old read-back path saw there.
+struct LearnedArguments {
+    bool usable;     ///< values the indirect path can draw
+    u32 end;         ///< first + count
+    u32 base_vertex; ///< indexed draws: shaders also read it from a constant buffer (0x640)
+    u32 uses{};      ///< indirect draws since the values were read
+};
+// The base instance must be 0, as shaders also read it from a constant buffer (0x644).
+::Common::unordered_map<GPUVAddr, LearnedArguments> learned_arguments;
+// Largest first + count seen per index buffer address.
+::Common::unordered_map<GPUVAddr, u32> largest_index_ends;
+// Indexed draws read their values again after this many uses: a new base vertex or a draw past
+// the index limit corrects itself.
+constexpr u32 MaxIndexedUses = 256;
+constexpr u32 MaxLearnedVertices = 1U << 16;
+constexpr u32 MaxLearnedIndices = 1U << 22;
+
+bool StallLog() {
+    static const bool enabled = std::getenv("CONSTRUCT_STALL_LOG") != nullptr;
+    return enabled;
+}
+
+ArgumentStats& Stats() {
+    static ArgumentStats stats;
+    return stats;
+}
+
+} // Anonymous namespace
+
+bool MacroEngine::TryNativeIndirectArrays(Core::System& system, Maxwell3D& maxwell3d, u32 method,
+                                          std::span<const u32> parameters) {
+    static const bool disabled = [] {
+        const char* value = std::getenv("CONSTRUCT_INDIRECT");
+        return value != nullptr && value[0] == '0';
+    }();
+    if (disabled || !maxwell3d.AnyParametersDirty() ||
+        Settings::values.renderer_backend.GetValue() != Settings::RendererBackend::Vulkan) {
+        return false;
+    }
+    // The SDK's draw macros, by content. Arrays: (topology, count, instances, first, base
+    // instance); indexed: base vertex before the base instance. The "extended" ones also pass
+    // the base vertex / instance to the shaders in the driver's constant buffer.
+    const auto matches = [&](size_t instructions, u64 expected) {
+        const size_t start = size_t{method} * 3;
+        if (start + instructions * 3 > native_code.size()) {
+            return false;
+        }
+        u64 hash = 0xcbf29ce484222325ULL;
+        for (size_t i = 0; i < instructions * 3; ++i) {
+            hash = (hash ^ native_code[start + i]) * 0x100000001b3ULL;
+        }
+        return hash == expected;
+    };
+    const bool indexed = parameters.size() == 6;
+    const bool extended = indexed ? matches(14, 0x5360a09ac90e16c0ULL)
+                                  : parameters.size() == 5 && matches(9, 0x457a4e9560915830ULL);
+    if (!extended && !(indexed ? matches(10, 0xd11d56facfb0c568ULL)
+                               : parameters.size() == 5 && matches(8, 0x9cc18f53e6508c63ULL))) {
+        if (StallLog() && maxwell3d.AnyParametersGpuDirty()) {
+            ++Stats().other[(u64{method} << 32) | (parameters.empty() ? 0 : parameters[0])];
+            Stats().Tick();
+        }
+        return false;
+    }
+    const u32 argument_words = indexed ? 5 : 4;
+    const size_t argument_bytes = argument_words * sizeof(u32);
+    const GPUVAddr address = maxwell3d.GetMacroAddress(1);
+    if (address == 0 || (address & 3) != 0 ||
+        maxwell3d.GetMacroAddress(argument_words) != address + argument_bytes - sizeof(u32)) {
+        return false;
+    }
+    const auto count = [](u64 ArgumentStats::*member) {
+        if (StallLog()) {
+            ++(Stats().*member);
+            Stats().Tick();
+        }
+    };
+    auto& draw_manager = maxwell3d.draw_manager;
+    auto& draw_state = draw_manager.draw_state;
+    const auto& index_buffer = maxwell3d.regs.index_buffer;
+    const auto topology = static_cast<Maxwell3D::Regs::PrimitiveTopology>(parameters[0]);
+    const auto drawable = [&](Maxwell3D::Regs::PrimitiveTopology value) {
+        if (indexed) {
+            // Quads and 8-bit indices may need host index buffers sized by the count.
+            return IsTopologySafe(value) &&
+                   (index_buffer.format == Maxwell3D::Regs::IndexFormat::UnsignedShort ||
+                    index_buffer.format == Maxwell3D::Regs::IndexFormat::UnsignedInt) &&
+                   draw_state.inline_index_draw_indexes.empty();
+        }
+        return value == Maxwell3D::Regs::PrimitiveTopology::Quads || IsTopologySafe(value);
+    };
+    const auto& memory = maxwell3d.GetMemoryManager();
+    const bool dirty =
+        memory.IsMemoryDirty(address, argument_bytes, VideoCommon::CacheType::NoTextureCache);
+    const auto it = learned_arguments.find(address);
+    const bool known = it != learned_arguments.end();
+    const LearnedArguments learned = known ? it->second : LearnedArguments{};
+    u32 index_limit = 0;
+    bool usable = dirty && learned.usable && drawable(topology) &&
+                  (!indexed || learned.uses < MaxIndexedUses) &&
+                  memory.IsContinuousRange(address, argument_bytes);
+    if (usable && indexed) {
+        // Indices to keep in sync for the draw. The same argument address serves other meshes in
+        // later frames, so leave room for the largest draw seen from this index buffer.
+        const GPUVAddr start = index_buffer.StartAddress();
+        const GPUVAddr end = index_buffer.EndAddress();
+        const u64 wanted = std::bit_ceil((std::max)(u64{largest_index_ends[start]} + 1, u64{0x10000}));
+        u64 bytes = wanted * index_buffer.FormatSizeInBytes();
+        if (end > start) {
+            bytes = (std::min)(bytes, u64{end - start});
+        } else if (end != 0) {
+            bytes = 0; // Switch 2 games leave the limit at 0
+        }
+        if (bytes != 0) {
+            index_limit = static_cast<u32>(memory.MaxContinuousRange(start, bytes) /
+                                           index_buffer.FormatSizeInBytes());
+        }
+        usable = index_limit >= learned.end && index_limit != 0;
+    }
+    if (!usable) {
+        count(!dirty ? &ArgumentStats::clean
+                     : !known ? &ArgumentStats::unlearned : &ArgumentStats::rejected);
+        if (StallLog() && dirty && known) {
+            const char* const reason =
+                !learned.usable ? "values"
+                : indexed && !draw_state.inline_index_draw_indexes.empty() ? "inline indices"
+                : !drawable(topology) ? "topology or index format"
+                : !memory.IsContinuousRange(address, argument_bytes) ? "split memory"
+                : indexed && learned.uses >= MaxIndexedUses ? "a fresh look"
+                                                                     : "index buffer size";
+            ++Stats().reasons[fmt::format("{} {}", indexed ? "indexed" : "arrays", reason)];
+        }
+        // Read the arguments back as before and remember whether they suit an indirect draw.
+        maxwell3d.RefreshParameters();
+        if (StallLog() && indexed && dirty) {
+            static u32 samples{};
+            static std::chrono::steady_clock::time_point next{};
+            const auto now = std::chrono::steady_clock::now();
+            if (samples < 400 && (samples % 8 != 0 || now >= next)) {
+                if (samples++ % 8 == 0) {
+                    next = now + std::chrono::seconds(5);
+                }
+                LOG_INFO(HW_GPU, "Indexed arguments at {:#x}: topology {}, count {}, instances {}, first {}, base vertex {}, "
+                         "base instance {}; index format {}, {:#x} bytes, inline {}", address, parameters[0], parameters[1],
+                         parameters[2], parameters[3], parameters[4], parameters[5], static_cast<u32>(index_buffer.format),
+                         index_buffer.EndAddress() - index_buffer.StartAddress(),
+                         draw_state.inline_index_draw_indexes.size());
+            }
+        }
+        if (learned_arguments.size() > 0x10000) {
+            learned_arguments.clear();
+        }
+        const u32 max_count = indexed ? MaxLearnedIndices : MaxLearnedVertices;
+        const bool plausible = parameters[argument_words] == 0 && parameters[1] <= max_count &&
+                               parameters[3] <= max_count && parameters[2] <= 0x10000;
+        learned_arguments.insert_or_assign(
+            address, LearnedArguments{plausible, plausible ? parameters[1] + parameters[3] : 0,
+                                      indexed ? parameters[4] : 0});
+        if (indexed && plausible) {
+            if (largest_index_ends.size() > 0x1000) {
+                largest_index_ends.clear();
+            }
+            u32& largest = largest_index_ends[index_buffer.StartAddress()];
+            largest = (std::max)(largest, parameters[1] + parameters[3]);
+        }
+        return false;
+    }
+    // The register writes of the macro around its draw.
+    const auto write_bases = [&](u32 base_vertex) {
+        if (indexed) {
+            maxwell3d.CallMethod(system, MAXWELL3D_REG_INDEX(vertex_id_base), base_vertex, true);
+            maxwell3d.CallMethod(system, MAXWELL3D_REG_INDEX(global_base_vertex_index), base_vertex, true);
+        }
+        maxwell3d.CallMethod(system, MAXWELL3D_REG_INDEX(global_base_instance_index), 0, true);
+        if (extended) {
+            maxwell3d.CallMethod(system, MAXWELL3D_REG_INDEX(const_buffer.offset), indexed ? 0x640 : 0x644, true);
+            maxwell3d.CallMethod(system, MAXWELL3D_REG_INDEX(const_buffer.buffer), base_vertex, true);
+            if (indexed) {
+                maxwell3d.CallMethod(system, MAXWELL3D_REG_INDEX(const_buffer.buffer) + 1, 0, true);
+            }
+        }
+    };
+    write_bases(learned.base_vertex);
+    // draw.begin: issues a pending instanced draw and sets the topology.
+    maxwell3d.CallMethod(system, MAXWELL3D_REG_INDEX(draw) + 1, parameters[0], true);
+    draw_manager.UpdateTopology(maxwell3d);
+    if (!drawable(draw_state.topology)) {
+        // The interpreter runs the macro instead and writes all of this again.
+        count(&ArgumentStats::rejected);
+        return false;
+    }
+    if (indexed) {
+        ++learned_arguments[address].uses;
+    }
+    count(indexed ? &ArgumentStats::indexed : &ArgumentStats::indirect);
+    draw_state.draw_indexed = false;
+    draw_state.base_instance = 0;
+    draw_state.base_index = maxwell3d.regs.global_base_vertex_index;
+    if (indexed) {
+        draw_state.index_buffer = index_buffer;
+        draw_state.index_buffer.first = 0;
+        draw_state.index_buffer.count = index_limit;
+        maxwell3d.dirty.flags[VideoCommon::Dirty::IndexBuffer] = true;
+    } else {
+        draw_state.vertex_buffer.first = 0;
+        draw_state.vertex_buffer.count = MaxLearnedVertices;
+    }
+    auto& params = draw_manager.indirect_state;
+    params = {};
+    params.is_indexed = indexed;
+    params.indirect_start_address = address;
+    params.buffer_size = argument_bytes;
+    params.max_draw_counts = 1;
+    params.convert_arrays = true;
+    params.index_limit = index_limit;
+    draw_manager.ProcessDrawIndirect(maxwell3d);
+    params.convert_arrays = false;
+    if (indexed) {
+        maxwell3d.dirty.flags[VideoCommon::Dirty::IndexBuffer] = true;
+        write_bases(0);
+    }
+    return true;
+}
+
 void MacroEngine::Execute(Core::System& system, Engines::Maxwell3D& maxwell3d, u32 method,
                           std::span<const u32> parameters) {
     if (native_turing) {
+        if (TryNativeIndirectArrays(system, maxwell3d, method, parameters)) {
+            return;
+        }
         maxwell3d.RefreshParameters();
         const auto context = reinterpret_cast<std::uintptr_t>(this);
         static std::unordered_set<std::uintptr_t> captured_contexts;

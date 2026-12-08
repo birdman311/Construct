@@ -4,15 +4,28 @@
 // SPDX-FileCopyrightText: Copyright 2019 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
 #include <utility>
+#include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include <fmt/format.h>
 
 #include "video_core/renderer_vulkan/vk_query_cache.h"
 
+#include "common/logging.h"
+#include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/thread.h"
 #include "video_core/gpu_logging/gpu_logging.h"
@@ -26,6 +39,88 @@
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace Vulkan {
+
+namespace {
+bool StallLogEnabled() {
+    static const bool enabled = std::getenv("CONSTRUCT_STALL_LOG") != nullptr;
+    return enabled;
+}
+
+double MsBetween(std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+}
+
+// Counts which code waits for the GPU (exe offsets of the call stack), logged every 5 s.
+void NoteWaitCaller(double ms) {
+#ifdef _WIN32
+    struct Caller {
+        std::array<void*, 14> frames{};
+        u64 count{};
+        double ms{};
+    };
+    static std::mutex mutex;
+    static std::map<ULONG, Caller> callers;
+    static auto last = std::chrono::steady_clock::now();
+    Caller caller;
+    ULONG hash = 0;
+    RtlCaptureStackBackTrace(2, static_cast<ULONG>(caller.frames.size()), caller.frames.data(), &hash);
+    std::scoped_lock lock{mutex};
+    Caller& entry = callers[hash];
+    entry.frames = caller.frames;
+    ++entry.count;
+    entry.ms += ms;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::seconds(5)) {
+        return;
+    }
+    last = now;
+    std::vector<const Caller*> order;
+    for (const auto& [key, value] : callers) {
+        order.push_back(&value);
+    }
+    std::ranges::sort(order, [](const Caller* a, const Caller* b) { return a->count > b->count; });
+    const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+    std::string text;
+    for (size_t i = 0; i < (std::min)(order.size(), size_t{6}); ++i) {
+        text += fmt::format("\n    {} waits, {:.0f} ms:", order[i]->count, order[i]->ms);
+        for (void* const frame : order[i]->frames) {
+            if (frame) {
+                text += fmt::format(" {:x}", reinterpret_cast<std::uintptr_t>(frame) - base);
+            }
+        }
+    }
+    LOG_INFO(Render_Vulkan, "GPU wait callers:{}", text);
+    callers.clear();
+#endif
+}
+
+// When the worker last handed work to the driver (steady clock ticks).
+std::atomic<std::chrono::steady_clock::rep> last_submit_end{};
+} // Anonymous namespace
+
+Scheduler::StallTimer::StallTimer(const char* name_) : name{name_} {
+    if (StallLogEnabled()) {
+        begin = std::chrono::steady_clock::now();
+    }
+}
+
+void Scheduler::StallTimer::Locked() {
+    if (StallLogEnabled()) {
+        locked = std::chrono::steady_clock::now();
+    }
+}
+
+Scheduler::StallTimer::~StallTimer() {
+    if (!StallLogEnabled()) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (const double ms = MsBetween(begin, now); ms > 60.0) {
+        const bool has_lock = locked != std::chrono::steady_clock::time_point{};
+        LOG_INFO(Render_Vulkan, "FREEZE {}: {:.0f} ms ({:.0f} ms of it waiting for the lock)", name,
+                 ms, has_lock ? MsBetween(begin, locked) : 0.0);
+    }
+}
 
 void Scheduler::CommandChunk::ExecuteAll(vk::CommandBuffer cmdbuf,
                                          vk::CommandBuffer upload_cmdbuf) {
@@ -45,7 +140,7 @@ void Scheduler::CommandChunk::ExecuteAll(vk::CommandBuffer cmdbuf,
 Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
     : device{device_}, state_tracker{state_tracker_},
       master_semaphore{std::make_unique<MasterSemaphore>(device)},
-      command_pool{std::make_unique<CommandPool>(*master_semaphore, device)} {
+      command_pool{std::make_unique<CommandPool>(*master_semaphore, device)}, job_timer{JobTimer::Create(device)} {
 
     AcquireNewChunk();
     AllocateWorkerCommandBuffer();
@@ -64,8 +159,24 @@ u64 Scheduler::Flush(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore) {
 void Scheduler::Finish(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore) {
     // When finishing, we need to wait for the submission to have executed on the device.
     const u64 presubmit_tick = CurrentTick();
+    const auto begin = std::chrono::steady_clock::now();
     SubmitExecution(signal_semaphore, wait_semaphore);
     Wait(presubmit_tick);
+    if (StallLogEnabled()) {
+        const auto now = std::chrono::steady_clock::now();
+        const double ms = MsBetween(begin, now);
+        if (job_timer) {
+            NoteWaitCaller(ms);
+        }
+        if (ms > 60.0) {
+            const std::chrono::steady_clock::time_point submitted{
+                std::chrono::steady_clock::duration{last_submit_end.load()}};
+            LOG_INFO(Render_Vulkan,
+                     "FREEZE GPU finish: {:.0f} ms, work reached the driver after {:.0f} ms, "
+                     "video memory used {} MiB", ms, MsBetween(begin, submitted),
+                     device.CanReportMemoryUsage() ? device.GetDeviceMemoryUsage() >> 20 : 0);
+        }
+    }
     AllocateNewContext();
 }
 
@@ -112,8 +223,11 @@ void Scheduler::BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass
     for (u32 i = 0; i < clear_value_count && i < values.size(); ++i) {
         values[i] = clear_values[i];
     }
-    Record([renderpass, framebuffer_handle, render_area, values, clear_value_count](
-               vk::CommandBuffer cmdbuf) {
+    Record([renderpass, framebuffer_handle, render_area, values, clear_value_count,
+            timer = job_timer.get()](vk::CommandBuffer cmdbuf) {
+        if (timer) {
+            timer->Mark(cmdbuf, {.kind = JobTimer::Kind::Other});
+        }
         const VkRenderPassBeginInfo renderpass_bi{
             .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
             .pNext = nullptr,
@@ -327,7 +441,10 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
             // Perform the work, tracking whether the chunk was a submission
             // before executing.
             const bool has_submit = work->HasSubmit();
-            work->ExecuteAll(current_cmdbuf, current_upload_cmdbuf);
+            {
+                StallTimer timer{has_submit ? "worker (with submit)" : "worker"};
+                work->ExecuteAll(current_cmdbuf, current_upload_cmdbuf);
+            }
 
             // If the chunk was a submission, reallocate the command buffer.
             if (has_submit) {
@@ -359,6 +476,9 @@ void Scheduler::AllocateWorkerCommandBuffer() {
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
         .pInheritanceInfo = nullptr,
     });
+    if (job_timer) {
+        job_timer->BeginSubmission(current_cmdbuf, current_upload_cmdbuf);
+    }
 }
 
 u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore) {
@@ -375,6 +495,9 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
             .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
         };
         upload_cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, WRITE_BARRIER);
+        if (job_timer) {
+            job_timer->EndSubmission(cmdbuf);
+        }
         upload_cmdbuf.End();
         cmdbuf.End();
 
@@ -382,7 +505,12 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
             on_submit();
         }
 
+        StallTimer timer{"queue submit"};
         std::scoped_lock lock{submit_mutex};
+        timer.Locked();
+        SCOPE_EXIT {
+            last_submit_end = std::chrono::steady_clock::now().time_since_epoch().count();
+        };
         switch (const VkResult result = master_semaphore->SubmitQueue(
                     cmdbuf, upload_cmdbuf, signal_semaphore, wait_semaphore, signal_value)) {
         case VK_SUCCESS:

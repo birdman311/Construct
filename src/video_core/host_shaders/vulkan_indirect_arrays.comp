@@ -1,0 +1,57 @@
+// SPDX-FileCopyrightText: Copyright 2026 birdman311
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Turns guest draw arguments the GPU wrote (count, instances, first, base instance; indexed draws
+// have the base vertex before the base instance) into host indirect arguments. Quads become indexed triangles of the quad index buffer. Implausible
+// arguments draw nothing: they would hang the host GPU.
+
+#version 450
+
+layout(local_size_x = 1) in;
+
+layout(std430, binding = 0) readonly buffer Arguments {
+    uint data[];
+};
+
+layout(std430, binding = 1) writeonly buffer Result {
+    uint result[5];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint word_offset;
+    uint mode;  // 0: arrays, 1: quads, 2: indexed
+    uint limit; // last vertex, or vertices the quad index buffer covers, or last guest index
+};
+
+void main() {
+    uint count = data[word_offset];
+    uint instances = data[word_offset + 1];
+    const uint first = data[word_offset + 2];
+    const uint last = data[word_offset + 3];
+    if (count > limit || first > limit || first + count > limit || instances > (1u << 20) ||
+        (instances != 0u && count > (1u << 30) / instances)) {
+        count = 0u;
+        instances = 0u;
+    }
+    if (mode == 2u) {
+        result[0] = count;
+        result[1] = instances;
+        result[2] = first;
+        result[3] = last;
+        result[4] = data[word_offset + 4];
+    } else if (mode == 1u) {
+        // The index buffer holds one copy of its quads for each value of first % 4.
+        const uint copy_start = (first % 4u) * (limit / 4u);
+        result[0] = (count / 4u) * 6u;
+        result[1] = instances;
+        result[2] = (copy_start + first / 4u) * 6u;
+        result[3] = 0u;
+        result[4] = last;
+    } else {
+        result[0] = count;
+        result[1] = instances;
+        result[2] = first;
+        result[3] = last;
+        result[4] = 0u;
+    }
+}

@@ -211,7 +211,7 @@ std::optional<VideoCore::RasterizerDownloadArea> BufferCache<P>::GetFlushArea(DA
 template <class P>
 void BufferCache<P>::DownloadMemory(DAddr device_addr, u64 size) {
     ForEachBufferInRange(device_addr, size, [&](BufferId, Buffer& buffer) {
-        DownloadBufferMemory(buffer, device_addr, size);
+        DownloadBufferMemory(buffer, device_addr, size, true);
     });
 }
 
@@ -397,8 +397,10 @@ void BufferCache<P>::BindHostGeometryBuffers(bool is_indexed) {
         BindHostIndexBuffer();
     } else if constexpr (!HAS_FULL_INDEX_AND_PRIMITIVE_SUPPORT) {
         const auto& draw_state = maxwell3d->draw_manager.draw_state;
-        if (draw_state.topology == Maxwell::PrimitiveTopology::Quads ||
-            draw_state.topology == Maxwell::PrimitiveTopology::QuadStrip) {
+        if (current_draw_indirect && current_draw_indirect->convert_arrays) {
+            // ConvertIndirectArrays binds it
+        } else if (draw_state.topology == Maxwell::PrimitiveTopology::Quads ||
+                   draw_state.topology == Maxwell::PrimitiveTopology::QuadStrip) {
             runtime.BindQuadIndexBuffer(draw_state.topology, draw_state.vertex_buffer.first,
                                         draw_state.vertex_buffer.count);
         }
@@ -955,6 +957,16 @@ void BufferCache<P>::BindHostDrawIndirectBuffers() {
         bind_buffer(channel_state->count_buffer_binding);
     }
     bind_buffer(channel_state->indirect_buffer_binding);
+    if constexpr (requires { runtime.GetConvertedIndirect(); }) {
+        if (current_draw_indirect->convert_arrays) {
+            const Binding& binding = channel_state->indirect_buffer_binding;
+            Buffer& buffer = slot_buffers[binding.buffer_id];
+            runtime.ConvertIndirectArrays(buffer, buffer.Offset(binding.device_addr),
+                                          maxwell3d->draw_manager.draw_state.topology ==
+                                              Maxwell::PrimitiveTopology::Quads,
+                                          current_draw_indirect->index_limit);
+        }
+    }
 }
 
 template <class P>
@@ -2036,7 +2048,55 @@ void BufferCache<P>::DownloadBufferMemory(Buffer& buffer) {
 }
 
 template <class P>
-void BufferCache<P>::DownloadBufferMemory(Buffer& buffer, DAddr device_addr, u64 size) {
+void BufferCache<P>::FinishDownload(DAddr device_addr, u64 size, bool release_mutex) {
+    static const bool log_stalls = std::getenv("CONSTRUCT_STALL_LOG") != nullptr;
+    using Clock = std::chrono::steady_clock;
+    const auto begin = log_stalls ? Clock::now() : Clock::time_point{};
+    if (release_mutex) {
+        // The guest's main thread (OnCPUWrite) and the fence thread need this mutex: holding it
+        // while the host GPU works froze both for the whole wait.
+        in_flight_start = Common::AlignDown(device_addr, DEVICE_PAGESIZE);
+        in_flight_end = Common::AlignUp(device_addr + size, DEVICE_PAGESIZE);
+        mutex.unlock();
+        runtime.Finish();
+        mutex.lock();
+    } else {
+        runtime.Finish();
+    }
+    if (log_stalls) {
+        static u64 waits{}, released{};
+        static double total_ms{}, longest_ms{};
+        static Clock::time_point last = begin;
+        const auto now = Clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(now - begin).count();
+        ++waits;
+        released += release_mutex ? 1 : 0;
+        total_ms += ms;
+        longest_ms = (std::max)(longest_ms, ms);
+        if (now - last >= std::chrono::seconds(5)) {
+            LOG_INFO(HW_GPU, "GPU download waits in {:.1f} s, frame {}: {} ({} unlocked), {:.0f} ms total, longest {:.1f} ms",
+                     std::chrono::duration<double>(now - last).count(), frame_tick, waits, released,
+                     total_ms, longest_ms);
+            waits = released = 0;
+            total_ms = longest_ms = 0.0;
+            last = now;
+        }
+    }
+}
+
+template <class P>
+void BufferCache<P>::DownloadBufferMemory(Buffer& buffer, DAddr device_addr, u64 size,
+                                          bool release_mutex) {
+    if (release_mutex) {
+        // Data a pending fence promised to the guest is taken over by this download: the fence
+        // must not be signalled before it is stored, so keep the mutex. Same when another
+        // download is already in flight.
+        const DAddr start = Common::AlignDown(device_addr, DEVICE_PAGESIZE);
+        const DAddr end = Common::AlignUp(device_addr + size, DEVICE_PAGESIZE);
+        release_mutex = in_flight_end == 0;
+        async_downloads.ForEachInRange(start, end - start,
+                                       [&](DAddr, DAddr, s32) { release_mutex = false; });
+    }
     boost::container::small_vector<BufferCopy, 1> copies;
     u64 total_size_bytes = 0;
     u64 largest_copy = 0;
@@ -2076,13 +2136,18 @@ void BufferCache<P>::DownloadBufferMemory(Buffer& buffer, DAddr device_addr, u64
             buffer.MarkUsage(copy.src_offset, copy.size);
         }
         runtime.CopyBuffer(download_staging.buffer, buffer, copies_span, true);
-        runtime.Finish();
+        FinishDownload(device_addr, size, release_mutex);
         for (const BufferCopy& copy : copies) {
             const DAddr copy_device_addr = buffer.CpuAddr() + copy.src_offset;
             // Undo the modified offset
             const u64 dst_offset = copy.dst_offset - download_staging.offset;
             const u8* copy_mapped_memory = mapped_memory + dst_offset;
             device_memory.WriteBlockUnsafe(copy_device_addr, copy_mapped_memory, copy.size);
+        }
+        if (release_mutex) {
+            in_flight_start = 0;
+            in_flight_end = 0;
+            in_flight_cv.notify_all();
         }
     } else {
         const std::span<u8> immediate_buffer = ImmediateBuffer(largest_copy);

@@ -164,6 +164,14 @@ public:
         jit_state.reg = value;
     }
 
+    void GetFirst8Registers(u64* out) const {
+        std::memcpy(out, jit_state.reg.data(), 8 * sizeof(u64));
+    }
+
+    void SetFirst8Registers(const u64* in) {
+        std::memcpy(jit_state.reg.data(), in, 8 * sizeof(u64));
+    }
+
     Vector GetVector(size_t index) const {
         return {jit_state.vec.at(index * 2), jit_state.vec.at(index * 2 + 1)};
     }
@@ -369,6 +377,14 @@ std::array<u64, 31> Jit::GetRegisters() const {
 
 void Jit::SetRegisters(const std::array<u64, 31>& value) {
     impl->SetRegisters(value);
+}
+
+void Jit::GetFirst8Registers(u64* out) const {
+    impl->GetFirst8Registers(out);
+}
+
+void Jit::SetFirst8Registers(const u64* in) {
+    impl->SetFirst8Registers(in);
 }
 
 Vector Jit::GetVector(size_t index) const {

@@ -167,9 +167,17 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
         case IR::AbstractSyntaxNode::Type::Repeat: {
             Id cond{ctx.Def(node.data.repeat.cond)};
             if (!Settings::values.disable_shader_loop_safety_checks) {
+                // Structured loops wrap their condition in a ConditionRef.
+                IR::Value repeat_cond{node.data.repeat.cond};
+                if (const IR::Inst* const inst{repeat_cond.TryInstRecursive()};
+                    inst && inst->GetOpcode() == IR::Opcode::ConditionRef) {
+                    repeat_cond = inst->Arg(0);
+                }
+                const bool endless{repeat_cond.IsImmediate() && repeat_cond.U1()};
+                const u32 limit{endless ? program.endless_loop_limit : 0x2000u};
                 const Id pointer_type{ctx.TypePointer(spv::StorageClass::Private, ctx.U32[1])};
                 const Id safety_counter{ctx.AddGlobalVariable(
-                    pointer_type, spv::StorageClass::Private, ctx.Const(0x2000u))};
+                    pointer_type, spv::StorageClass::Private, ctx.Const(limit))};
                 if (ctx.profile.supported_spirv >= 0x00010400) {
                     ctx.interfaces.push_back(safety_counter);
                 }

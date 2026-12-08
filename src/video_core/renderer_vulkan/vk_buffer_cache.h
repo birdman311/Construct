@@ -162,6 +162,21 @@ public:
 
     void BindQuadIndexBuffer(PrimitiveTopology topology, u32 first, u32 count);
 
+    struct ConvertedIndirect {
+        VkBuffer buffer{};
+        VkDeviceSize offset{};
+        bool is_indexed{};
+    };
+
+    /// Converts guest array draw arguments in a buffer for the next indirect draw, and binds the
+    /// quad index buffer when they draw quads.
+    /// index_limit: guest indices an indexed draw may use, 0 for array draws.
+    void ConvertIndirectArrays(Buffer& buffer, u32 offset, bool quads, u32 index_limit);
+
+    const ConvertedIndirect& GetConvertedIndirect() const {
+        return converted_indirect;
+    }
+
     void BindVertexBuffer(u32 index, VkBuffer buffer, u32 offset, u32 size, u32 stride);
 
     void BindVertexBuffers(VideoCommon::HostBindings<Buffer>& bindings);
@@ -289,6 +304,8 @@ private:
 
     std::unique_ptr<Uint8Pass> uint8_pass;
     QuadIndexedPass quad_index_pass;
+    IndirectArraysPass indirect_arrays_pass;
+    ConvertedIndirect converted_indirect{};
 
     MultiRangeBufferCache multi_range_buffers;
     boost::container::small_vector<MultiRangeSource, 16> multi_range_sources;

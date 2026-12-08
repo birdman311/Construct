@@ -158,7 +158,9 @@ SparseBuffer MultiRangeBufferCache::CreateSparse(const Device& device, Scheduler
     vk::Fence fence = device.GetLogical().CreateFence(fence_ci);
     VkResult bind_result = VK_ERROR_UNKNOWN;
     {
+        Scheduler::StallTimer timer{"sparse bind"};
         std::scoped_lock lock{scheduler.submit_mutex};
+        timer.Locked();
         bind_result = device.GetGraphicsQueue().BindSparse(bind_info, *fence);
     }
     if (bind_result != VK_SUCCESS) {

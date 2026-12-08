@@ -960,7 +960,9 @@ const Kernel::PhysicalCore& KernelCore::PhysicalCore(std::size_t id) const {
 size_t KernelCore::CurrentPhysicalCoreIndex() const {
     const u32 core_id = impl->GetCurrentHostThreadID();
     if (core_id >= Core::Hardware::NUM_CPU_CORES) {
-        return Core::Hardware::NUM_CPU_CORES - 1;
+        // Host threads that are not a guest core act as the last *active* core (core 3 with 4
+        // cores, as before; core 5 would sit idle when fewer than 6 cores are in use).
+        return Core::Hardware::ActiveCpuCores() - 1;
     }
     return core_id;
 }

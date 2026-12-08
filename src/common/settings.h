@@ -265,6 +265,17 @@ struct Values {
                                                     Category::Cpu};
     SwitchableSetting<CpuAccuracy, true> cpu_accuracy{linkage, CpuAccuracy::Auto,
                                                       "cpu_accuracy", Category::Cpu};
+    // Emulated CPU cores (4-6). Switch 2 games also use cores 4 and 5; with 4 their threads
+    // share core 0. Applied when a game starts.
+    SwitchableSetting<u32, true> cpu_cores{linkage,
+                                           4,
+                                           4,
+                                           6,
+                                           "cpu_cores",
+                                           Category::Cpu,
+                                           Specialization::Countable,
+                                           true,
+                                           false};
     SwitchableSetting<CpuClock> cpu_clock{linkage,
                                               CpuClock::Normal,
                                               "fast_cpu_time",

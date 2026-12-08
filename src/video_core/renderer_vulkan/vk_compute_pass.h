@@ -91,6 +91,26 @@ private:
     ComputePassDescriptorQueue& compute_pass_descriptor_queue;
 };
 
+/// Converts GPU-written guest array draw arguments to host indirect arguments.
+class IndirectArraysPass final : public ComputePass {
+public:
+    explicit IndirectArraysPass(const Device& device_, Scheduler& scheduler_,
+                                DescriptorPool& descriptor_pool_,
+                                StagingBufferPool& staging_buffer_pool_,
+                                ComputePassDescriptorQueue& compute_pass_descriptor_queue_);
+
+    enum class Mode : u32 { Arrays, Quads, Indexed };
+
+    /// limit: vertices or indices a draw may use; more than that draws nothing.
+    std::pair<VkBuffer, VkDeviceSize> Convert(VkBuffer src_buffer, u32 src_offset, Mode mode,
+                                              u32 limit);
+
+private:
+    Scheduler& scheduler;
+    StagingBufferPool& staging_buffer_pool;
+    ComputePassDescriptorQueue& compute_pass_descriptor_queue;
+};
+
 class ConditionalRenderingResolvePass final : public ComputePass {
 public:
     explicit ConditionalRenderingResolvePass(

@@ -1,13 +1,16 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <QPushButton>
 #include <QRadioButton>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <qdesktopservices.h>
 #include "common/logging.h"
+#include "common/scm_rev.h"
 #include "qt_common/abstract/frontend.h"
 #include "qt_common/abstract/progress.h"
+#include "qt_common/config/uisettings.h"
 #include "ui_update_dialog.h"
 #include "update_dialog.h"
 
@@ -26,16 +29,25 @@ UpdateDialog::UpdateDialog(const Common::Net::Release& release, QWidget* parent)
     ui->setupUi(this);
 
     ui->version->setText(
-        tr("%1 is available for download.").arg(QString::fromStdString(release.title)));
+        tr("%1 is out! You have %2.")
+            .arg(QString::fromStdString(release.title).toHtmlEscaped(),
+                 QString::fromUtf8(Common::g_construct_version)));
+    ui->buttonBox->button(QDialogButtonBox::Yes)->setText(tr("Get the update"));
+    ui->buttonBox->button(QDialogButtonBox::No)->setText(tr("Not now"));
+    connect(ui->dont_show, &QCheckBox::toggled, this,
+            [](bool checked) { UISettings::values.check_for_updates = !checked; });
     ui->url->setText(
-        tr("<a href=\"%1\">View on Forgejo</a>").arg(QString::fromStdString(release.html_url)));
+        tr("<a href=\"%1\">View on GitHub</a>").arg(QString::fromStdString(release.html_url)));
 
     std::string text{release.body};
     if (auto pos = text.find("# Packages"); pos != std::string::npos) {
         text = text.substr(0, pos);
     }
 
-    ui->body->setMarkdown(QString::fromStdString(text));
+    // Keep the line breaks of plain text notes, like GitHub does.
+    QString notes = QString::fromStdString(text);
+    notes.remove(QLatin1Char('\r')).replace(QLatin1Char('\n'), QStringLiteral("  \n"));
+    ui->body->setMarkdown(notes);
 
     // TODO(crueter): Find a way to set default
     const auto assets = release.GetPlatformAssets();

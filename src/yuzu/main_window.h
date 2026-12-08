@@ -446,6 +446,7 @@ private slots:
 
 #ifdef ENABLE_UPDATE_CHECKER
     void OnEmulatorUpdateAvailable();
+    void ShowUpdateNotice();
 #endif
 
 private:
@@ -504,6 +505,7 @@ private:
 #ifdef ENABLE_UPDATE_CHECKER
     QFuture<std::optional<Common::Net::Release>> update_future;
     QFutureWatcher<std::optional<Common::Net::Release>> update_watcher;
+    std::optional<Common::Net::Release> pending_update;
 #endif
 
     MultiplayerState* multiplayer_state = nullptr;

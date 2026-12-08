@@ -140,6 +140,7 @@ bool DmaPusher::Step() {
     }
 
     if (header.size > 0) {
+        bool macro_arguments = false;
         if (subchannels[dma_state.subchannel] && dma_state.method_count) {
             const auto engine = subchannel_type[dma_state.subchannel];
             const bool kepler_payload = engine == Engines::EngineTypes::KeplerCompute && dma_state.method == ComputeInline && dma_state.non_incrementing;
@@ -165,6 +166,7 @@ bool DmaPusher::Step() {
                 const bool argument_entry = macro_payload && channel_state.native_abi &&
                                             header.size <= dma_state.method_count &&
                                             header.size <= 64;
+                macro_arguments = argument_entry;
                 engine_state->current_dirty = gpu_dirty || argument_entry;
                 engine_state->current_gpu_dirty = gpu_dirty;
             }
@@ -174,8 +176,11 @@ bool DmaPusher::Step() {
         // newer words in memory that the safe read would flush.
         const bool submitted = command_resume_offset == 0 &&
                                dma_pushbuffer_subindex < command_list.submitted_offsets.size() &&
-                               !(use_safe && memory_manager.IsMemoryDirty(dma_state.dma_get,
-                                                                          header.size * sizeof(u32)));
+                               // A macro's argument entry is re-read (or drawn indirectly) by
+                               // the macro itself: no wait for the host GPU here.
+                               (macro_arguments ||
+                                !(use_safe && memory_manager.IsMemoryDirty(dma_state.dma_get,
+                                                                           header.size * sizeof(u32))));
         if (submitted) {
             const std::span<const CommandHeader> commands{
                 command_list.submitted_words.data() +
@@ -183,6 +188,12 @@ bool DmaPusher::Step() {
                 header.size};
             command_resume_offset += ProcessCommands(commands, 0);
         } else if (use_safe) {
+            // NVN2 draw arguments written by the GPU come as tiny entries of their own. The safe
+            // read below flushed them page by page before the macro's windowed flush could run,
+            // so one frame waited for the whole host GPU many times. Take the window first.
+            if (channel_state.native_abi && header.size <= 64) {
+                memory_manager.FlushArgumentWindow(dma_state.dma_get, header.size * sizeof(u32));
+            }
             Tegra::Memory::GpuGuestMemory<Tegra::CommandHeader, Tegra::Memory::GuestMemoryFlags::SafeRead>headers(memory_manager, dma_state.dma_get, header.size, &command_headers);
             const std::span<const CommandHeader> commands{headers.data(), headers.size()};
             command_resume_offset += ProcessCommands(commands.subspan(command_resume_offset), command_resume_offset);

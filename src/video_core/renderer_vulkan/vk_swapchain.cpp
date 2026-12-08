@@ -226,7 +226,9 @@ void Swapchain::Present(VkSemaphore render_semaphore) {
         .pImageIndices = &image_index,
         .pResults = nullptr,
     };
+    Scheduler::StallTimer timer{"present"};
     std::scoped_lock lock{scheduler.submit_mutex};
+    timer.Locked();
     switch (const VkResult result = present_queue.Present(present_info)) {
     case VK_SUCCESS:
         break;
